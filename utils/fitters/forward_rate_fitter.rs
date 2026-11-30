@@ -115,7 +115,7 @@ pub struct ForwardRateFitter {
     init_disc: StepRates,
     cost_cfg: ForwardRateFitCostConfig,
     fwd_expiries: Vec<i64>,     // sorted: every quote's forward expiry (sec), a step of both curves
-    bids: Array1<f64>,          // futures and pairs' parity forwards; 0 is no bid
+    bids: Array1<f64>,          // futures, and pairs' C - P + K; 0 is no bid
     asks: Array1<f64>,          // f64::MAX is no ask
     strikes: Array1<f64>,       // 0 for a future
     disc_expiries: Array1<i64>, // each quote's own expiry (sec), where its discount is read
@@ -208,14 +208,16 @@ impl ForwardRateFitter {
             }
         }
         for (key, [(call_bid, call_ask), (put_bid, put_ask)]) in pairs {
-            // the forward's bid sells the call and buys the put
+            // the forward's bid sells the call and buys the put. Pairs are carried as C - P + K = D (F - K) + K:
+            // positive like option quotes, so 0 stays free to mean no bid and the surface fitter's buffer applies as is
+            let strike = f64::from_bits(key.2);
             let bid = if call_bid != 0.0 && put_ask != f64::MAX {
-                call_bid - put_ask
+                call_bid - put_ask + strike
             } else {
                 0.0
             };
             let ask = if call_ask != f64::MAX && put_bid != 0.0 {
-                call_ask - put_bid
+                call_ask - put_bid + strike
             } else {
                 f64::MAX
             };
@@ -285,15 +287,19 @@ impl ForwardRateFitter {
             cost.disc_reg += step_cost.disc_reg;
             cost.total += step_cost.total;
         }
-        let curve = |rates: Vec<f64>, tail: TailExtrapolation| StepRates {
-            ref_sec: self.ref_sec,
-            expiries: self.fwd_expiries.clone(),
-            rates,
-            tail,
-        };
         Ok(ForwardRateFit {
-            fwd: curve(fwd_rates, self.cost_cfg.fwd_tail),
-            disc: curve(disc_rates, self.cost_cfg.disc_tail),
+            fwd: StepRates::new(
+                self.ref_sec,
+                self.fwd_expiries.clone(),
+                fwd_rates,
+                self.cost_cfg.fwd_tail,
+            ),
+            disc: StepRates::new(
+                self.ref_sec,
+                self.fwd_expiries.clone(),
+                disc_rates,
+                self.cost_cfg.disc_tail,
+            ),
             cost,
         })
     }
@@ -351,7 +357,7 @@ struct StepFitter {
     fwd_start: f64, // the forward where the step starts
     fwd_init: f64,  // the rates the step starts from and is regularized towards
     disc_init: f64,
-    bids: Array1<f64>,        // the step's futures and pairs' parity forwards; 0 is no bid
+    bids: Array1<f64>,        // the step's futures, and pairs' C - P + K; 0 is no bid
     asks: Array1<f64>,        // f64::MAX is no ask
     strikes: Array1<f64>,     // 0 for a future
     disc_starts: Array1<f64>, // each pair's discount factor before the step's rate acts on it
@@ -385,7 +391,8 @@ impl StepFitter {
             .map(|i| match self.strikes[i] == 0.0 {
                 true => forward,
                 false => {
-                    self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp() * (forward - self.strikes[i])
+                    let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp();
+                    disc_factor * (forward - self.strikes[i]) + self.strikes[i]
                 }
             })
             .collect();
@@ -393,17 +400,9 @@ impl StepFitter {
     }
 
     fn miss_bp(&self, i: usize, px: f64) -> f64 {
-        // buffered as C - P + K, positive like the surface fitter's quotes; f64::MAX + K is still f64::MAX
-        let strike = self.strikes[i];
-        let bid = if self.bids[i] != 0.0 {
-            self.bids[i] + strike
-        } else {
-            0.0
-        };
         let buffer = self.cost_cfg.buffer_bp * BP * self.spot;
-        let (bid, ask) = buffered_bbo(bid, self.asks[i] + strike, buffer);
-        let px = px + strike;
-        let under = if bid != 0.0 { (bid - px).max(0.0) } else { 0.0 };
+        let (bid, ask) = buffered_bbo(self.bids[i], self.asks[i], buffer);
+        let under = if bid > 0.0 { (bid - px).max(0.0) } else { 0.0 };
         let over = (px - ask).max(0.0);
         (over - under) / (self.spot * BP)
     }
@@ -506,8 +505,9 @@ impl Gradient for StepFitter {
                 d_fwd += cost_per_px * forward * BP;
             } else {
                 let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp();
+                let discounted = disc_factor * (forward - self.strikes[i]);
                 d_fwd += cost_per_px * disc_factor * forward * BP;
-                d_logit -= cost_per_px * px * self.disc_shares[i] * self.years * rate_per_logit;
+                d_logit -= cost_per_px * discounted * self.disc_shares[i] * self.years * rate_per_logit;
             }
         }
         d_fwd += self.cost_cfg.fwd_reg_cost * smooth_abs_slope(param[0] - self.fwd_init * self.years / BP, eps);
@@ -532,8 +532,8 @@ mod tests {
             fwd_start: 100.2,
             fwd_init: 0.05,
             disc_init: 0.04,
-            bids: array![100.9, 11.5, 0.4],
-            asks: array![101.0, 11.6, 0.5],
+            bids: array![100.9, 101.5, 110.4],
+            asks: array![101.0, 101.6, 110.5],
             strikes: array![0.0, 90.0, 110.0],
             disc_starts: array![1.0, 0.998, 0.995],
             disc_shares: array![0.0, 0.6, 0.0],

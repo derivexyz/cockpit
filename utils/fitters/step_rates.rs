@@ -29,6 +29,15 @@ pub struct StepRates {
 }
 
 impl StepRates {
+    pub fn new(ref_sec: i64, expiries: Vec<i64>, rates: Vec<f64>, tail: TailExtrapolation) -> Self {
+        Self {
+            ref_sec,
+            expiries,
+            rates,
+            tail,
+        }
+    }
+
     pub fn new_flat(rate: f64) -> Self {
         Self {
             ref_sec: 0,
