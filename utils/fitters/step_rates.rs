@@ -28,7 +28,6 @@ pub struct StepRates {
 }
 
 impl StepRates {
-    /// One rate for all time: a single step to the last representable second.
     pub fn new_flat(rate: f64) -> Self {
         Self {
             start_sec: 0,
@@ -38,7 +37,6 @@ impl StepRates {
         }
     }
 
-    /// The rate past the last expiry.
     pub fn tail_rate(&self) -> f64 {
         let last = *self.expiries.last().expect("a curve has a step");
         match self.tail {
@@ -49,7 +47,6 @@ impl StepRates {
         }
     }
 
-    /// The rate integrated from `from_sec` to `to_sec`, rate × years; 0 unless `to_sec` is later.
     pub fn integral(&self, from_sec: i64, to_sec: i64) -> f64 {
         let last = *self.expiries.last().expect("a curve has a step");
         let years_past_last = (to_sec - from_sec.max(last)).max(0) as f64 / SEC_PER_YEAR;
@@ -61,7 +58,6 @@ impl StepRates {
         self.steps_integral(from_sec, to_sec.min(last)) + tail
     }
 
-    /// The steps' rates integrated from `from_sec` to `to_sec`, up to the last expiry.
     fn steps_integral(&self, from_sec: i64, to_sec: i64) -> f64 {
         let mut sum = 0.0;
         let mut start = from_sec;
@@ -78,12 +74,10 @@ impl StepRates {
         sum / SEC_PER_YEAR
     }
 
-    /// What a forward curve carries spot by: exp(∫ rate dt).
     pub fn growth(&self, from_sec: i64, to_sec: i64) -> f64 {
         self.integral(from_sec, to_sec).exp()
     }
 
-    /// A discount curve's factor: exp(-∫ rate dt).
     pub fn discount(&self, from_sec: i64, to_sec: i64) -> f64 {
         (-self.integral(from_sec, to_sec)).exp()
     }

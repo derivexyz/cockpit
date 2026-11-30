@@ -74,7 +74,6 @@ impl Default for ForwardRateFitCostConfig {
 }
 
 impl ForwardRateFitCostConfig {
-    /// A quote tightened by `buffer_bp` of spot on each side, at most to the mid. Missing sides stay missing.
     fn buffered_bbo(&self, (bid, ask): (f64, f64), spot: f64) -> (f64, f64) {
         let (has_bid, has_ask) = (bid != 0.0, ask != f64::MAX);
         let buffer = self.buffer_bp * BP * spot;
@@ -144,9 +143,6 @@ pub struct ForwardRateFitter {
 }
 
 impl ForwardRateFitter {
-    /// A fitter with no quotes yet. Each step starts from, and is regularized towards, its init curve's average rate
-    /// over it: e.g. `StepRates::new_flat` of the 30-day mean funding rate, or each expiry's time-weighted average of
-    /// its recent fits. The discount's init rates lie between 0 and its cap.
     pub fn new(
         ref_sec: i64,
         spot: f64,
@@ -179,9 +175,6 @@ impl ForwardRateFitter {
         })
     }
 
-    /// As the surface fitter takes quotes: a bid of 0 is no bid and an ask of f64::MAX no ask. `fwd_expiries` are
-    /// where each quote's forward is read: its own expiry, or for an option on a future that future's. Calls and puts
-    /// are paired by expiry, forward expiry and strike; a future's strike is ignored.
     pub fn with_quotes(
         mut self,
         bids: Array1<f64>,
@@ -252,7 +245,6 @@ impl ForwardRateFitter {
         Ok(self)
     }
 
-    /// Fits the steps shortest first, each with the ones before held, then carries both curves on past the last.
     pub fn fit(&self) -> Result<ForwardRateFit> {
         if self.expiries.is_empty() {
             return Ok(self.report(self.init_fwd.clone(), self.init_disc.clone(), CostBreakdown::default()));
@@ -282,7 +274,6 @@ impl ForwardRateFitter {
         Ok(self.report(fwd, disc, cost))
     }
 
-    /// Each step's length, years.
     fn step_years(&self) -> Vec<f64> {
         let mut prev = self.ref_sec;
         self.expiries
@@ -291,7 +282,6 @@ impl ForwardRateFitter {
             .collect()
     }
 
-    /// Step `k`'s problem: the quotes whose forward is read at its end, with the fitted steps before it held.
     fn step_fitter(&self, k: usize, fwd_rates: &[f64], disc_rates: &[f64], years: &[f64]) -> StepFitter {
         let held = |rates: &[f64], steps: usize| -> f64 { rates[..steps].iter().zip(years).map(|(r, y)| r * y).sum() };
         let step_start = |d: usize| if d == 0 { self.ref_sec } else { self.expiries[d - 1] };
@@ -326,14 +316,12 @@ impl ForwardRateFitter {
         }
     }
 
-    /// bp of spot `px` lies above the ask (positive) or under the bid (negative); 0 inside.
     fn miss_bp((bid, ask): (f64, f64), px: f64, spot: f64) -> f64 {
         let under = if bid != 0.0 { (bid - px).max(0.0) } else { 0.0 };
         let over = (px - ask).max(0.0);
         (over - under) / (spot * BP)
     }
 
-    /// The fit with each expiry's forward, discount factor and misses against the raw quotes.
     fn report(&self, fwd: StepRates, disc: StepRates, cost: CostBreakdown) -> ForwardRateFit {
         // (expiry, forward expiry) -> (quotes, outside, sum of squared misses)
         let mut expiries: BTreeMap<(i64, i64), (usize, usize, f64)> = BTreeMap::new();
@@ -392,7 +380,6 @@ struct StepFitter {
 }
 
 impl StepFitter {
-    /// The step's (forward rate, discount rate) and its cost.
     fn fit(self) -> Result<((f64, f64), CostBreakdown)> {
         let start = self.disc_start();
         let logit = (start / (self.cost_cfg.disc_cap - start)).ln();
@@ -404,7 +391,6 @@ impl StepFitter {
         ))
     }
 
-    /// The discount rate the step starts at: its init, kept off the sigmoid's ends.
     fn disc_start(&self) -> f64 {
         let cap = self.cost_cfg.disc_cap;
         self.disc_init.clamp(DISC_START_MARGIN * cap, (1.0 - DISC_START_MARGIN) * cap)
@@ -414,7 +400,6 @@ impl StepFitter {
         self.cost_cfg.disc_cap / (1.0 + (-logit).exp())
     }
 
-    /// Each quote's price, and the forward at the step's end.
     fn prices(&self, param: &Array1<f64>) -> (Vec<f64>, f64) {
         let (forward, rate) = (self.fwd_start * (param[0] * BP).exp(), self.disc_rate(param[1]));
         let prices = (0..self.bids.len())
@@ -449,8 +434,6 @@ impl StepFitter {
         }
     }
 
-    /// BFGS from the inits. A gradient of one quote's miss first steps the forward by a bp, and the discount rate by
-    /// what moves the step's discount a bp at its start.
     fn run_bfgs(&self, initial_param: Array1<f64>) -> Result<Array1<f64>> {
         let start = self.disc_start();
         let bp_per_logit = start * (1.0 - start / self.cost_cfg.disc_cap) * self.years / BP;
