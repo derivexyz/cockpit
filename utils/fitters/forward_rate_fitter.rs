@@ -208,8 +208,7 @@ impl ForwardRateFitter {
             }
         }
         for (key, [(call_bid, call_ask), (put_bid, put_ask)]) in pairs {
-            // the forward's bid sells the call and buys the put. Pairs are carried as C - P + K = D (F - K) + K:
-            // positive like option quotes, so 0 stays free to mean no bid and the surface fitter's buffer applies as is
+            // syn fwds are offset by K: C - P + K = D (F - K) + K, to avoid neg bids.
             let strike = f64::from_bits(key.2);
             let bid = if call_bid != 0.0 && put_ask != f64::MAX {
                 call_bid - put_ask + strike
