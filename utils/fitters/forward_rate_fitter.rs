@@ -274,11 +274,11 @@ impl ForwardRateFitter {
                 cost: CostBreakdown::default(),
             });
         }
-        let years = self.step_years();
+        let taus = self.step_taus();
         let (mut fwd_rates, mut disc_rates): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
         let mut cost = CostBreakdown::default();
         for k in 0..self.fwd_expiries.len() {
-            let ((fwd_rate, disc_rate), step_cost) = self.step_fitter(k, &fwd_rates, &disc_rates, &years).fit()?;
+            let ((fwd_rate, disc_rate), step_cost) = self.step_fitter(k, &fwd_rates, &disc_rates, &taus).fit()?;
             fwd_rates.push(fwd_rate);
             disc_rates.push(disc_rate);
             cost.bbo += step_cost.bbo;
@@ -303,7 +303,7 @@ impl ForwardRateFitter {
         })
     }
 
-    fn step_years(&self) -> Vec<f64> {
+    fn step_taus(&self) -> Vec<f64> {
         let mut prev = self.ref_sec;
         self.fwd_expiries
             .iter()
@@ -311,10 +311,11 @@ impl ForwardRateFitter {
             .collect()
     }
 
-    fn step_fitter(&self, k: usize, fwd_rates: &[f64], disc_rates: &[f64], years: &[f64]) -> StepFitter {
-        let held = |rates: &[f64], steps: usize| -> f64 { rates[..steps].iter().zip(years).map(|(r, y)| r * y).sum() };
+    fn step_fitter(&self, k: usize, fwd_rates: &[f64], disc_rates: &[f64], taus: &[f64]) -> StepFitter {
+        let held =
+            |rates: &[f64], steps: usize| -> f64 { rates[..steps].iter().zip(taus).map(|(rate, tau)| rate * tau).sum() };
         let step_start = |d: usize| if d == 0 { self.ref_sec } else { self.fwd_expiries[d - 1] };
-        let init_rate = |init: &StepRates| init.integral(step_start(k), self.fwd_expiries[k]) / years[k];
+        let init_rate = |init: &StepRates| init.integral(step_start(k), self.fwd_expiries[k]) / taus[k];
         let quotes: Vec<usize> = (0..self.bids.len()).filter(|&i| self.fwd_expiry_idx[i] == k).collect();
         // each pair's discount before this step's rate acts on it, and the share of the step it acts over: a pair
         // expiring in an earlier step reads held rates alone
@@ -322,17 +323,17 @@ impl ForwardRateFitter {
             .iter()
             .map(|&i| {
                 let d = self.fwd_expiries.partition_point(|&e| e < self.disc_expiries[i]);
-                let share = (self.disc_expiries[i] - step_start(d)) as f64 / SEC_PER_YEAR / years[d];
+                let share = (self.disc_expiries[i] - step_start(d)) as f64 / SEC_PER_YEAR / taus[d];
                 match d == k {
                     true => ((-held(disc_rates, k)).exp(), share),
-                    false => ((-(held(disc_rates, d) + disc_rates[d] * share * years[d])).exp(), 0.0),
+                    false => ((-(held(disc_rates, d) + disc_rates[d] * share * taus[d])).exp(), 0.0),
                 }
             })
             .unzip();
         StepFitter {
             cost_cfg: self.cost_cfg.clone(),
             spot: self.spot,
-            years: years[k],
+            tau: taus[k],
             fwd_start: self.spot * held(fwd_rates, k).exp(),
             fwd_init: init_rate(&self.init_fwd),
             disc_init: init_rate(&self.init_disc),
@@ -352,7 +353,7 @@ impl ForwardRateFitter {
 struct StepFitter {
     cost_cfg: ForwardRateFitCostConfig,
     spot: f64,
-    years: f64,     // the step's length
+    tau: f64,       // the step's length, years
     fwd_start: f64, // the forward where the step starts
     fwd_init: f64,  // the rates the step starts from and is regularized towards
     disc_init: f64,
@@ -367,10 +368,10 @@ impl StepFitter {
     fn fit(self) -> Result<((f64, f64), CostBreakdown)> {
         let start = self.disc_start();
         let logit = (start / (self.cost_cfg.disc_cap - start)).ln();
-        let initial_param = Array1::from(vec![self.fwd_init * self.years / BP, logit]);
+        let initial_param = Array1::from(vec![self.fwd_init * self.tau / BP, logit]);
         let param = self.run_bfgs(initial_param)?;
         Ok((
-            (param[0] * BP / self.years, self.disc_rate(param[1])),
+            (param[0] * BP / self.tau, self.disc_rate(param[1])),
             self.cost_breakdown(&param),
         ))
     }
@@ -390,7 +391,7 @@ impl StepFitter {
             .map(|i| match self.strikes[i] == 0.0 {
                 true => forward,
                 false => {
-                    let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp();
+                    let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.tau).exp();
                     disc_factor * (forward - self.strikes[i]) + self.strikes[i]
                 }
             })
@@ -411,9 +412,9 @@ impl StepFitter {
         let (prices, _) = self.prices(param);
         let bbo = self.cost_cfg.bbo_cost
             * prices.iter().enumerate().map(|(i, &px)| smooth_abs(self.miss_bp(i, px), eps)).sum::<f64>();
-        let fwd_reg = self.cost_cfg.fwd_reg_cost * smooth_abs(param[0] - self.fwd_init * self.years / BP, eps);
+        let fwd_reg = self.cost_cfg.fwd_reg_cost * smooth_abs(param[0] - self.fwd_init * self.tau / BP, eps);
         let rate_off = (self.disc_rate(param[1]) - self.disc_init) / BP;
-        let disc_reg = self.cost_cfg.disc_reg_cost * rate_off * rate_off * self.years;
+        let disc_reg = self.cost_cfg.disc_reg_cost * rate_off * rate_off * self.tau;
         CostBreakdown {
             bbo,
             fwd_reg,
@@ -424,7 +425,7 @@ impl StepFitter {
 
     fn run_bfgs(&self, initial_param: Array1<f64>) -> Result<Array1<f64>> {
         let start = self.disc_start();
-        let bp_per_logit = start * (1.0 - start / self.cost_cfg.disc_cap) * self.years / BP;
+        let bp_per_logit = start * (1.0 - start / self.cost_cfg.disc_cap) * self.tau / BP;
         let inv_hessian =
             Array2::from_diag(&Array1::from(vec![1.0, 1.0 / (bp_per_logit * bp_per_logit)])) / self.cost_cfg.bbo_cost;
         let (mut start, mut progressed) = (initial_param, false);
@@ -503,14 +504,14 @@ impl Gradient for StepFitter {
             if self.strikes[i] == 0.0 {
                 d_fwd += cost_per_px * forward * BP;
             } else {
-                let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp();
+                let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.tau).exp();
                 let discounted = disc_factor * (forward - self.strikes[i]);
                 d_fwd += cost_per_px * disc_factor * forward * BP;
-                d_logit -= cost_per_px * discounted * self.disc_shares[i] * self.years * rate_per_logit;
+                d_logit -= cost_per_px * discounted * self.disc_shares[i] * self.tau * rate_per_logit;
             }
         }
-        d_fwd += self.cost_cfg.fwd_reg_cost * smooth_abs_slope(param[0] - self.fwd_init * self.years / BP, eps);
-        d_logit += 2.0 * self.cost_cfg.disc_reg_cost * (rate - self.disc_init) / (BP * BP) * self.years * rate_per_logit;
+        d_fwd += self.cost_cfg.fwd_reg_cost * smooth_abs_slope(param[0] - self.fwd_init * self.tau / BP, eps);
+        d_logit += 2.0 * self.cost_cfg.disc_reg_cost * (rate - self.disc_init) / (BP * BP) * self.tau * rate_per_logit;
         Ok(Array1::from(vec![d_fwd, d_logit]))
     }
 }
@@ -527,7 +528,7 @@ mod tests {
         let step = StepFitter {
             cost_cfg: ForwardRateFitCostConfig::default(),
             spot: 100.0,
-            years: 30.0 / 365.0,
+            tau: 30.0 / 365.0,
             fwd_start: 100.2,
             fwd_init: 0.05,
             disc_init: 0.04,

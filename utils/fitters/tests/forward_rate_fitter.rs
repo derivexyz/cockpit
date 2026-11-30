@@ -10,7 +10,7 @@ const FWD_GUESS: f64 = 0.05;
 const DISC_GUESS: f64 = 0.039;
 const STRIKES: [f64; 5] = [70.0, 85.0, 100.0, 115.0, 130.0];
 
-fn years(expiry: i64) -> f64 {
+fn tau(expiry: i64) -> f64 {
     (expiry - REF_SEC) as f64 / SEC_PER_YEAR
 }
 
@@ -263,7 +263,8 @@ fn each_step_starts_from_its_init_curves_rate_over_it() {
 #[test]
 fn every_expiry_of_a_kinked_curve_is_fitted_within_its_quotes() {
     // each expiry has its own step, so no expiry is traded off against another, as one curve shape across expiries
-    // (Haruko's SR) had to be, and needed offsets for. Futures are quoted 1 bp each side: a forward within 1 bp is inside
+    // (Haruko's SR) had to be, and needed offsets for. Futures are quoted 1 bp each side: a forward within 1 bp of
+    // them is inside their books
     let truth = Truth::new_kinked();
     let fit = truth.to_quotes(1.0, 5.0).fit(DISC_GUESS, ForwardRateFitCostConfig::default());
     for &expiry in &truth.expiries {
@@ -277,7 +278,7 @@ fn each_tail_carries_the_curve_past_its_last_expiry() {
     // the kinked curve's last step is 6%, and its average rate to half a year 2.1%
     let truth = Truth::new_kinked();
     let last = *truth.expiries.last().unwrap();
-    let zero_rate = truth.fwd.integral(REF_SEC, last) / years(last);
+    let zero_rate = truth.fwd.integral(REF_SEC, last) / tau(last);
     for (tail, want) in [
         (TailExtrapolation::FlatFwdRate, 0.06),
         (TailExtrapolation::FlatZeroRate, zero_rate),
@@ -407,7 +408,7 @@ fn options_on_a_future_read_its_forward_and_their_own_discount() {
     assert_eq!(fit.disc.expiries, fit.fwd.expiries);
     assert!(truth.forward_bp_off(&fit, future).abs() < 1.0);
     for option_expiry in [early, late] {
-        let rate = -fit.disc.discount(REF_SEC, option_expiry).ln() / years(option_expiry);
+        let rate = -fit.disc.discount(REF_SEC, option_expiry).ln() / tau(option_expiry);
         assert!(
             (rate - 0.045).abs() < 0.001,
             "discount rate {rate:.4} to {option_expiry} vs 0.045 (guess {DISC_GUESS})"
@@ -419,8 +420,8 @@ fn options_on_a_future_read_its_forward_and_their_own_discount() {
 fn otm_legs_banded_by_their_mark_vol_pin_the_forward_their_books_cannot() {
     // a month at 10% carry and no future, options at a 60% vol: ITM legs 5 cents wide on each side, OTM legs 50 cents,
     // as on books whose wings are quoted wide. Their pairs allow any forward within 54 bp, so it stays at the 5% guess,
-    // 41 bp low. Banded within a factor 1.1 of the 60% mark, the far OTM legs narrow to a few cents and their pairs allow
-    // forwards from 20 bp under to 19 bp over, the discount moving with them
+    // 41 bp low. Banded within a factor 1.1 of the 60% mark, the far OTM legs narrow to a few cents and their pairs
+    // allow forwards from 20 bp under to 19 bp over, the discount moving with them
     let month = expiry(30);
     let truth = Truth::new_flat(0.10, DISC_GUESS, vec![month]);
     let off = |mark_vol| {
@@ -434,8 +435,8 @@ fn otm_legs_banded_by_their_mark_vol_pin_the_forward_their_books_cannot() {
 
 #[test]
 fn a_mark_whose_band_crosses_its_book_leaves_the_leg_as_quoted() {
-    // one OTM put marked at three times the vol it trades at: its band sits above its ask, so its bid, ask or mark is bad
-    // and the leg counts as if it had no mark
+    // one OTM put marked at three times the vol it trades at: its band sits above its ask, so its bid, ask or mark is
+    // bad and the leg counts as if it had no mark
     let month = expiry(30);
     let truth = Truth::new_flat(0.10, DISC_GUESS, vec![month]);
     let fit = |put_85_mark| {
