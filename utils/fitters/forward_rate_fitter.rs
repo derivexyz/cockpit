@@ -13,18 +13,28 @@
 //! a steep carry costs no more per bp than a flat one, and squared on the discount. The discount's rates are fitted on
 //! a sigmoid between 0 and a cap, so money is never worth more later; the forward's carry takes either sign. With no
 //! quotes the fit is its init.
+//!
+//! An OTM option with a mark vol is first tightened to its Black prices around that vol on the init curves, so its pair
+//! is about as tight as its ITM leg. Its delta is small, so the init's forward barely moves its band.
+use crate::black76::OptionContract;
 use crate::fitters::line_search::{CappedLineSearch, LINE_SEARCH_MAX_ITERS};
+use crate::fitters::slice_fitter::buffered_bbo;
 use crate::fitters::step_rates::{StepRates, TailExtrapolation};
 use crate::SEC_PER_YEAR;
-use anyhow::{anyhow, bail, Result};
-use argmin::core::{CostFunction, Executor, Gradient, State};
+use anyhow::{anyhow, bail, Context, Result};
+use argmin::core::observers::{Observe, ObserverMode};
+use argmin::core::{CostFunction, Executor, Gradient, State, KV};
 use argmin::solver::linesearch::MoreThuenteLineSearch;
 use argmin::solver::quasinewton::BFGS;
 use ndarray::{Array1, Array2};
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 const BP: f64 = 1e-4;
 const FIT_MAX_ITERS: u64 = 500;
+/// BFGS runs per step: one that errors out hands its best iterate to the next, which starts over from the initial
+/// curvature.
+const BFGS_ATTEMPTS: usize = 3;
 /// A step's discount starts at least this share of the cap from either end, where its sigmoid still has a slope: an
 /// init at an end, e.g. averaged from fits held at 0, would start it where it cannot move.
 const DISC_START_MARGIN: f64 = 0.01;
@@ -53,6 +63,9 @@ pub struct ForwardRateFitCostConfig {
     pub disc_tail: TailExtrapolation,
     /// bp over which the misses and the forward regularization turn from quadratic to absolute.
     pub smoothing_bp: f64,
+    /// An OTM option's bid is raised to its price at mark vol / this, its ask lowered to its price at mark vol × this;
+    /// 1 prices it at its mark, under 1 leaves the books as quoted.
+    pub mark_iv_factor: f64,
 }
 
 impl Default for ForwardRateFitCostConfig {
@@ -60,32 +73,14 @@ impl Default for ForwardRateFitCostConfig {
         Self {
             bbo_cost: 1e-3,
             buffer_bp: 1.0,
-            // a hundredth of one quote's miss: never outvotes a quote
             fwd_reg_cost: 1e-5,
-            // a discount 1% off its init for a year costs a tenth of one quote's 1 bp miss
-            disc_reg_cost: 1e-8,
+            disc_reg_cost: 1e-6,
             disc_cap: 0.20,
-            // one odd last expiry moves an average far less than the last step
             fwd_tail: TailExtrapolation::FlatZeroRate,
             disc_tail: TailExtrapolation::FlatZeroRate,
             smoothing_bp: 0.5,
+            mark_iv_factor: 1.1,
         }
-    }
-}
-
-impl ForwardRateFitCostConfig {
-    fn buffered_bbo(&self, (bid, ask): (f64, f64), spot: f64) -> (f64, f64) {
-        let (has_bid, has_ask) = (bid != 0.0, ask != f64::MAX);
-        let buffer = self.buffer_bp * BP * spot;
-        let buffer = if has_bid && has_ask {
-            buffer.min(0.5 * (ask - bid).max(0.0))
-        } else {
-            buffer
-        };
-        (
-            if has_bid { bid + buffer } else { bid },
-            if has_ask { ask - buffer } else { ask },
-        )
     }
 }
 
@@ -97,25 +92,11 @@ pub struct CostBreakdown {
     pub total: f64,
 }
 
-/// The quotes of one expiry (sec) and forward expiry (sec): a future's, or an option expiry's pairs.
-#[derive(Clone, Debug)]
-pub struct ExpiryFit {
-    pub expiry: i64,
-    pub fwd_expiry: i64,
-    pub forward: f64,
-    pub discount: f64,
-    pub quotes: usize,
-    pub outside: usize,
-    /// Of the misses beyond the raw bids and asks, bp of spot.
-    pub rms_miss_bp: f64,
-}
-
 #[derive(Clone, Debug)]
 pub struct ForwardRateFit {
     pub fwd: StepRates,
     pub disc: StepRates,
     pub cost: CostBreakdown,
-    pub expiries: Vec<ExpiryFit>,
 }
 
 fn smooth_abs(x: f64, eps: f64) -> f64 {
@@ -153,9 +134,12 @@ impl ForwardRateFitter {
         if !(spot.is_finite() && spot > 0.0) {
             bail!("spot must be positive, got {spot}");
         }
-        if let Some(rate) = init_disc.rates.iter().find(|&&rate| !(rate > 0.0 && rate < cost_cfg.disc_cap)) {
+        init_fwd.validate().context("forward init")?;
+        init_disc.validate().context("discount init")?;
+        // a fit may land on either end, and the next pass starts from it
+        if let Some(rate) = init_disc.rates.iter().find(|&&rate| !(0.0..=cost_cfg.disc_cap).contains(&rate)) {
             bail!(
-                "discount init rates lie between 0 and the cap {}, got {rate}",
+                "discount init rates lie within 0 and the cap {}, got {rate}",
                 cost_cfg.disc_cap
             );
         }
@@ -175,6 +159,7 @@ impl ForwardRateFitter {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn with_quotes(
         mut self,
         bids: Array1<f64>,
@@ -183,6 +168,7 @@ impl ForwardRateFitter {
         expiries: Array1<i64>,
         fwd_expiries: Array1<i64>,
         kinds: Array1<QuoteKind>,
+        mark_vols: Array1<f64>, // bands wide OTM options for better pcp range. Not used if 0.
     ) -> Result<Self> {
         let n = bids.len();
         if [
@@ -191,6 +177,7 @@ impl ForwardRateFitter {
             expiries.len(),
             fwd_expiries.len(),
             kinds.len(),
+            mark_vols.len(),
         ]
         .iter()
         .any(|&len| len != n)
@@ -212,7 +199,13 @@ impl ForwardRateFitter {
                 kind => {
                     let key = (expiries[i], fwd_expiries[i], strikes[i].to_bits());
                     let pair = pairs.entry(key).or_insert([(0.0, f64::MAX); 2]);
-                    pair[(kind == QuoteKind::Put) as usize] = (bids[i], asks[i]);
+                    pair[(kind == QuoteKind::Put) as usize] = self.mark_banded(
+                        kind,
+                        strikes[i],
+                        (expiries[i], fwd_expiries[i]),
+                        (bids[i], asks[i]),
+                        mark_vols[i],
+                    );
                 }
             }
         }
@@ -245,9 +238,43 @@ impl ForwardRateFitter {
         Ok(self)
     }
 
+    fn mark_banded(
+        &self,
+        kind: QuoteKind,
+        strike: f64,
+        (expiry, fwd_expiry): (i64, i64),
+        (bid, ask): (f64, f64),
+        mark_vol: f64,
+    ) -> (f64, f64) {
+        let fwd = self.spot * self.init_fwd.growth(self.ref_sec, fwd_expiry);
+        let contract = OptionContract {
+            strike,
+            expiry_sec: (expiry - self.ref_sec) as f64,
+            is_call: kind == QuoteKind::Call,
+        };
+        let factor = self.cost_cfg.mark_iv_factor;
+        let is_otm = contract.is_call == (strike > fwd);
+        if !is_otm || mark_vol <= 0.0 || factor < 1.0 {
+            return (bid, ask);
+        }
+        let disc = self.init_disc.discount(self.ref_sec, expiry);
+        let banded_bid = bid.max(disc * contract.price(fwd, mark_vol / factor));
+        let banded_ask = ask.min(disc * contract.price(fwd, mark_vol * factor));
+        // a band that crosses the book means a bad bid, ask or mark: the leg stays as quoted, its pair plain parity
+        if banded_bid > banded_ask {
+            (bid, ask)
+        } else {
+            (banded_bid, banded_ask)
+        }
+    }
+
     pub fn fit(&self) -> Result<ForwardRateFit> {
         if self.expiries.is_empty() {
-            return Ok(self.report(self.init_fwd.clone(), self.init_disc.clone(), CostBreakdown::default()));
+            return Ok(ForwardRateFit {
+                fwd: self.init_fwd.clone(),
+                disc: self.init_disc.clone(),
+                cost: CostBreakdown::default(),
+            });
         }
         let years = self.step_years();
         let (mut fwd_rates, mut disc_rates): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
@@ -262,7 +289,7 @@ impl ForwardRateFitter {
             cost.total += step_cost.total;
         }
         let curve = |rates: Vec<f64>, tail: TailExtrapolation| StepRates {
-            start_sec: self.ref_sec,
+            ref_sec: self.ref_sec,
             expiries: self.expiries.clone(),
             rates,
             tail,
@@ -271,7 +298,7 @@ impl ForwardRateFitter {
             curve(fwd_rates, self.cost_cfg.fwd_tail),
             curve(disc_rates, self.cost_cfg.disc_tail),
         );
-        Ok(self.report(fwd, disc, cost))
+        Ok(ForwardRateFit { fwd, disc, cost })
     }
 
     fn step_years(&self) -> Vec<f64> {
@@ -313,49 +340,6 @@ impl ForwardRateFitter {
             is_futures: quotes.iter().map(|&i| self.is_futures[i]).collect(),
             disc_starts,
             disc_shares,
-        }
-    }
-
-    fn miss_bp((bid, ask): (f64, f64), px: f64, spot: f64) -> f64 {
-        let under = if bid != 0.0 { (bid - px).max(0.0) } else { 0.0 };
-        let over = (px - ask).max(0.0);
-        (over - under) / (spot * BP)
-    }
-
-    fn report(&self, fwd: StepRates, disc: StepRates, cost: CostBreakdown) -> ForwardRateFit {
-        // (expiry, forward expiry) -> (quotes, outside, sum of squared misses)
-        let mut expiries: BTreeMap<(i64, i64), (usize, usize, f64)> = BTreeMap::new();
-        for i in 0..self.bids.len() {
-            let (expiry, fwd_expiry) = (self.quote_expiries[i], self.expiries[self.fwd_expiry_idx[i]]);
-            let forward = self.spot * fwd.growth(self.ref_sec, fwd_expiry);
-            let px = if self.is_futures[i] {
-                forward
-            } else {
-                disc.discount(self.ref_sec, expiry) * (forward - self.strikes[i])
-            };
-            let miss = Self::miss_bp((self.bids[i], self.asks[i]), px, self.spot);
-            let (quotes, outside, sum_sq) = expiries.entry((expiry, fwd_expiry)).or_default();
-            *quotes += 1;
-            *outside += (miss != 0.0) as usize;
-            *sum_sq += miss * miss;
-        }
-        let expiries = expiries
-            .into_iter()
-            .map(|((expiry, fwd_expiry), (quotes, outside, sum_sq))| ExpiryFit {
-                expiry,
-                fwd_expiry,
-                forward: self.spot * fwd.growth(self.ref_sec, fwd_expiry),
-                discount: disc.discount(self.ref_sec, expiry),
-                quotes,
-                outside,
-                rms_miss_bp: (sum_sq / quotes as f64).sqrt(),
-            })
-            .collect();
-        ForwardRateFit {
-            fwd,
-            disc,
-            cost,
-            expiries,
         }
     }
 }
@@ -414,8 +398,19 @@ impl StepFitter {
     }
 
     fn miss_bp(&self, i: usize, px: f64) -> f64 {
-        let bbo = self.cost_cfg.buffered_bbo((self.bids[i], self.asks[i]), self.spot);
-        ForwardRateFitter::miss_bp(bbo, px, self.spot)
+        // buffered as C - P + K, positive like the surface fitter's quotes; f64::MAX + K is still f64::MAX
+        let strike = self.strikes[i];
+        let bid = if self.bids[i] != 0.0 {
+            self.bids[i] + strike
+        } else {
+            0.0
+        };
+        let buffer = self.cost_cfg.buffer_bp * BP * self.spot;
+        let (bid, ask) = buffered_bbo(bid, self.asks[i] + strike, buffer);
+        let px = px + strike;
+        let under = if bid != 0.0 { (bid - px).max(0.0) } else { 0.0 };
+        let over = (px - ask).max(0.0);
+        (over - under) / (self.spot * BP)
     }
 
     fn cost_breakdown(&self, param: &Array1<f64>) -> CostBreakdown {
@@ -439,12 +434,51 @@ impl StepFitter {
         let bp_per_logit = start * (1.0 - start / self.cost_cfg.disc_cap) * self.years / BP;
         let inv_hessian =
             Array2::from_diag(&Array1::from(vec![1.0, 1.0 / (bp_per_logit * bp_per_logit)])) / self.cost_cfg.bbo_cost;
-        let more_thuente = MoreThuenteLineSearch::<Array1<f64>, Array1<f64>, f64>::new();
-        let solver = BFGS::new(CappedLineSearch::new(more_thuente, LINE_SEARCH_MAX_ITERS));
-        let result = Executor::new(self.clone(), solver)
-            .configure(|state| state.param(initial_param).inv_hessian(inv_hessian).max_iters(FIT_MAX_ITERS))
-            .run()?;
-        result.state.get_best_param().cloned().ok_or_else(|| anyhow!("BFGS returned no parameters"))
+        let (mut start, mut progressed) = (initial_param, false);
+        let mut last_error = None;
+        for _ in 0..BFGS_ATTEMPTS {
+            let best_iterate = BestIterate::default();
+            let more_thuente = MoreThuenteLineSearch::<Array1<f64>, Array1<f64>, f64>::new();
+            let solver = BFGS::new(CappedLineSearch::new(more_thuente, LINE_SEARCH_MAX_ITERS));
+            let run = Executor::new(self.clone(), solver)
+                .configure(|state| state.param(start.clone()).inv_hessian(inv_hessian.clone()).max_iters(FIT_MAX_ITERS))
+                .add_observer(best_iterate.clone(), ObserverMode::Always)
+                .run();
+            match run {
+                Ok(result) => {
+                    return result.state.get_best_param().cloned().ok_or_else(|| anyhow!("BFGS returned no parameters"))
+                }
+                Err(error) => {
+                    if let Some(param) = best_iterate.take() {
+                        (start, progressed) = (param, true);
+                    }
+                    last_error = Some(error);
+                }
+            }
+        }
+        match (progressed, last_error) {
+            (false, Some(error)) => Err(error),
+            _ => Ok(start),
+        }
+    }
+}
+
+/// The solver's best iterate, kept so a run that errors out hands its progress to the next.
+#[derive(Clone, Default)]
+struct BestIterate(Arc<Mutex<Option<Array1<f64>>>>);
+
+impl BestIterate {
+    fn take(&self) -> Option<Array1<f64>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+}
+
+impl<I: State<Param = Array1<f64>, Float = f64>> Observe<I> for BestIterate {
+    fn observe_iter(&mut self, state: &I, _kv: &KV) -> Result<()> {
+        if let Some(param) = state.get_best_param() {
+            *self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(param.clone());
+        }
+        Ok(())
     }
 }
 

@@ -5,6 +5,7 @@
 //! The steps are fixed in calendar time, so as time passes the front step rolls off: a curve read after its first
 //! expiry carries at the second step's rate, without a refit.
 use crate::SEC_PER_YEAR;
+use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 
 /// How a curve carries on past its last expiry.
@@ -18,8 +19,8 @@ pub enum TailExtrapolation {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepRates {
-    /// When the first step starts, sec: `FlatZeroRate` averages from here.
-    pub start_sec: i64,
+    /// The time the curve is measured from, sec: its first step starts here and `FlatZeroRate` averages from here.
+    pub ref_sec: i64,
     /// Sorted and unique, sec; at least one.
     pub expiries: Vec<i64>,
     /// `rates[i]` holds up to `expiries[i]`, from `expiries[i - 1]`; the first from any time before.
@@ -30,11 +31,33 @@ pub struct StepRates {
 impl StepRates {
     pub fn new_flat(rate: f64) -> Self {
         Self {
-            start_sec: 0,
+            ref_sec: 0,
             expiries: vec![i64::MAX],
             rates: vec![rate],
             tail: TailExtrapolation::FlatFwdRate,
         }
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.expiries.is_empty(), "a curve has at least one step");
+        ensure!(
+            self.rates.len() == self.expiries.len(),
+            "{} rates for {} expiries",
+            self.rates.len(),
+            self.expiries.len()
+        );
+        ensure!(
+            self.expiries.windows(2).all(|pair| pair[0] < pair[1]),
+            "expiries are sorted and unique"
+        );
+        ensure!(
+            self.expiries[0] > self.ref_sec,
+            "the first expiry {} is after ref_sec {}",
+            self.expiries[0],
+            self.ref_sec
+        );
+        ensure!(self.rates.iter().all(|rate| rate.is_finite()), "rates are finite");
+        Ok(())
     }
 
     pub fn tail_rate(&self) -> f64 {
@@ -42,7 +65,7 @@ impl StepRates {
         match self.tail {
             TailExtrapolation::FlatFwdRate => *self.rates.last().expect("a rate per expiry"),
             TailExtrapolation::FlatZeroRate => {
-                self.steps_integral(self.start_sec, last) / ((last - self.start_sec) as f64 / SEC_PER_YEAR)
+                self.steps_integral(self.ref_sec, last) / ((last - self.ref_sec) as f64 / SEC_PER_YEAR)
             }
         }
     }

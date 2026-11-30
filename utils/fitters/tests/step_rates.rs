@@ -8,7 +8,7 @@ const DAY_YEARS: f64 = DAY as f64 / SEC_PER_YEAR;
 /// 30% to a day out, then 2% to a week.
 fn curve(tail: TailExtrapolation) -> StepRates {
     StepRates {
-        start_sec: NOW,
+        ref_sec: NOW,
         expiries: vec![NOW + DAY, NOW + 7 * DAY],
         rates: vec![0.30, 0.02],
         tail,
@@ -63,4 +63,43 @@ fn the_front_step_rolls_off_as_time_passes() {
         (before - 0.30 * 2.0 * DAY_YEARS).abs() < 1e-15,
         "the first rate holds before the first expiry too"
     );
+}
+
+#[test]
+fn validate_rejects_curves_that_cannot_be_read() {
+    // as stored curves are read back: no step panics, mismatched or unsorted steps misprice silently, and a flat-zero
+    // tail averages over nothing when the first expiry is not after ref_sec
+    let ok = curve(TailExtrapolation::FlatZeroRate);
+    assert!(ok.validate().is_ok());
+    assert!(StepRates::new_flat(0.05).validate().is_ok());
+    let bad = [
+        StepRates {
+            expiries: vec![],
+            rates: vec![],
+            ..ok.clone()
+        },
+        StepRates {
+            rates: vec![0.30],
+            ..ok.clone()
+        },
+        StepRates {
+            expiries: vec![NOW + 7 * DAY, NOW + DAY],
+            ..ok.clone()
+        },
+        StepRates {
+            expiries: vec![NOW + DAY, NOW + DAY],
+            ..ok.clone()
+        },
+        StepRates {
+            ref_sec: NOW + DAY,
+            ..ok.clone()
+        },
+        StepRates {
+            rates: vec![0.30, f64::NAN],
+            ..ok.clone()
+        },
+    ];
+    for curve in bad {
+        assert!(curve.validate().is_err(), "{curve:?}");
+    }
 }
