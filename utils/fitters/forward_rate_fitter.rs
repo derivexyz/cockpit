@@ -26,7 +26,7 @@ use argmin::core::observers::{Observe, ObserverMode};
 use argmin::core::{CostFunction, Executor, Gradient, State, KV};
 use argmin::solver::linesearch::MoreThuenteLineSearch;
 use argmin::solver::quasinewton::BFGS;
-use ndarray::{Array1, Array2};
+use ndarray::{Array1, Array2, Axis};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -114,13 +114,12 @@ pub struct ForwardRateFitter {
     init_fwd: StepRates,
     init_disc: StepRates,
     cost_cfg: ForwardRateFitCostConfig,
-    expiries: Vec<i64>,         // sorted: every quote's forward expiry (sec), a step of both curves
-    bids: Vec<f64>,             // futures and pairs' parity forwards; 0 is no bid
-    asks: Vec<f64>,             // f64::MAX is no ask
-    strikes: Vec<f64>,          // 0 for a future
-    quote_expiries: Vec<i64>,   // each quote's own expiry (sec), where its discount is read
-    fwd_expiry_idx: Vec<usize>, // each quote's forward expiry's index in expiries
-    is_futures: Vec<bool>,
+    expiries: Vec<i64>,            // sorted: every quote's forward expiry (sec), a step of both curves
+    bids: Array1<f64>,             // futures and pairs' parity forwards; 0 is no bid
+    asks: Array1<f64>,             // f64::MAX is no ask
+    strikes: Array1<f64>,          // 0 for a future
+    quote_expiries: Array1<i64>,   // each quote's own expiry (sec), where its discount is read
+    fwd_expiry_idx: Array1<usize>, // each quote's forward expiry's index in expiries
 }
 
 impl ForwardRateFitter {
@@ -150,12 +149,11 @@ impl ForwardRateFitter {
             init_disc,
             cost_cfg,
             expiries: vec![],
-            bids: vec![],
-            asks: vec![],
-            strikes: vec![],
-            quote_expiries: vec![],
-            fwd_expiry_idx: vec![],
-            is_futures: vec![],
+            bids: Array1::zeros(0),
+            asks: Array1::zeros(0),
+            strikes: Array1::zeros(0),
+            quote_expiries: Array1::zeros(0),
+            fwd_expiry_idx: Array1::zeros(0),
         })
     }
 
@@ -231,7 +229,6 @@ impl ForwardRateFitter {
         let step_of = |expiry: i64| self.expiries.partition_point(|&e| e < expiry);
         self.fwd_expiry_idx = quotes.keys().map(|&(_, fwd_expiry, _)| step_of(fwd_expiry)).collect();
         self.quote_expiries = quotes.keys().map(|&(expiry, _, _)| expiry).collect();
-        self.is_futures = quotes.keys().map(|&(_, _, strike)| strike == 0).collect();
         self.bids = quotes.values().map(|&(bid, _)| bid).collect();
         self.asks = quotes.values().map(|&(_, ask)| ask).collect();
         self.strikes = quotes.keys().map(|&(_, _, strike)| f64::from_bits(strike)).collect();
@@ -294,11 +291,11 @@ impl ForwardRateFitter {
             rates,
             tail,
         };
-        let (fwd, disc) = (
-            curve(fwd_rates, self.cost_cfg.fwd_tail),
-            curve(disc_rates, self.cost_cfg.disc_tail),
-        );
-        Ok(ForwardRateFit { fwd, disc, cost })
+        Ok(ForwardRateFit {
+            fwd: curve(fwd_rates, self.cost_cfg.fwd_tail),
+            disc: curve(disc_rates, self.cost_cfg.disc_tail),
+            cost,
+        })
     }
 
     fn step_years(&self) -> Vec<f64> {
@@ -334,12 +331,11 @@ impl ForwardRateFitter {
             fwd_start: self.spot * held(fwd_rates, k).exp(),
             fwd_init: init_rate(&self.init_fwd),
             disc_init: init_rate(&self.init_disc),
-            bids: quotes.iter().map(|&i| self.bids[i]).collect(),
-            asks: quotes.iter().map(|&i| self.asks[i]).collect(),
-            strikes: quotes.iter().map(|&i| self.strikes[i]).collect(),
-            is_futures: quotes.iter().map(|&i| self.is_futures[i]).collect(),
-            disc_starts,
-            disc_shares,
+            bids: self.bids.select(Axis(0), &quotes),
+            asks: self.asks.select(Axis(0), &quotes),
+            strikes: self.strikes.select(Axis(0), &quotes),
+            disc_starts: Array1::from(disc_starts),
+            disc_shares: Array1::from(disc_shares),
         }
     }
 }
@@ -355,12 +351,11 @@ struct StepFitter {
     fwd_start: f64, // the forward where the step starts
     fwd_init: f64,  // the rates the step starts from and is regularized towards
     disc_init: f64,
-    bids: Vec<f64>,    // the step's futures and pairs' parity forwards; 0 is no bid
-    asks: Vec<f64>,    // f64::MAX is no ask
-    strikes: Vec<f64>, // 0 for a future
-    is_futures: Vec<bool>,
-    disc_starts: Vec<f64>, // each pair's discount factor before the step's rate acts on it
-    disc_shares: Vec<f64>, // the share of the step's length the step's rate acts on each pair over
+    bids: Array1<f64>,        // the step's futures and pairs' parity forwards; 0 is no bid
+    asks: Array1<f64>,        // f64::MAX is no ask
+    strikes: Array1<f64>,     // 0 for a future
+    disc_starts: Array1<f64>, // each pair's discount factor before the step's rate acts on it
+    disc_shares: Array1<f64>, // the share of the step's length the step's rate acts on each pair over
 }
 
 impl StepFitter {
@@ -384,10 +379,10 @@ impl StepFitter {
         self.cost_cfg.disc_cap / (1.0 + (-logit).exp())
     }
 
-    fn prices(&self, param: &Array1<f64>) -> (Vec<f64>, f64) {
+    fn prices(&self, param: &Array1<f64>) -> (Array1<f64>, f64) {
         let (forward, rate) = (self.fwd_start * (param[0] * BP).exp(), self.disc_rate(param[1]));
         let prices = (0..self.bids.len())
-            .map(|i| match self.is_futures[i] {
+            .map(|i| match self.strikes[i] == 0.0 {
                 true => forward,
                 false => {
                     self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp() * (forward - self.strikes[i])
@@ -507,7 +502,7 @@ impl Gradient for StepFitter {
                 continue;
             }
             let cost_per_px = self.cost_cfg.bbo_cost * smooth_abs_slope(miss, eps) / (self.spot * BP);
-            if self.is_futures[i] {
+            if self.strikes[i] == 0.0 {
                 d_fwd += cost_per_px * forward * BP;
             } else {
                 let disc_factor = self.disc_starts[i] * (-rate * self.disc_shares[i] * self.years).exp();
@@ -524,6 +519,7 @@ impl Gradient for StepFitter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ndarray::array;
 
     #[test]
     fn a_steps_gradient_is_its_cost_slope() {
@@ -536,12 +532,11 @@ mod tests {
             fwd_start: 100.2,
             fwd_init: 0.05,
             disc_init: 0.04,
-            bids: vec![100.9, 11.5, 0.4],
-            asks: vec![101.0, 11.6, 0.5],
-            strikes: vec![0.0, 90.0, 110.0],
-            is_futures: vec![true, false, false],
-            disc_starts: vec![1.0, 0.998, 0.995],
-            disc_shares: vec![0.0, 0.6, 0.0],
+            bids: array![100.9, 11.5, 0.4],
+            asks: array![101.0, 11.6, 0.5],
+            strikes: array![0.0, 90.0, 110.0],
+            disc_starts: array![1.0, 0.998, 0.995],
+            disc_shares: array![0.0, 0.6, 0.0],
         };
         let logit = |rate: f64| (rate / (0.20 - rate)).ln();
         for param in [
