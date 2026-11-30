@@ -114,12 +114,12 @@ pub struct ForwardRateFitter {
     init_fwd: StepRates,
     init_disc: StepRates,
     cost_cfg: ForwardRateFitCostConfig,
-    expiries: Vec<i64>,            // sorted: every quote's forward expiry (sec), a step of both curves
-    bids: Array1<f64>,             // futures and pairs' parity forwards; 0 is no bid
-    asks: Array1<f64>,             // f64::MAX is no ask
-    strikes: Array1<f64>,          // 0 for a future
-    quote_expiries: Array1<i64>,   // each quote's own expiry (sec), where its discount is read
-    fwd_expiry_idx: Array1<usize>, // each quote's forward expiry's index in expiries
+    fwd_expiries: Vec<i64>,     // sorted: every quote's forward expiry (sec), a step of both curves
+    bids: Array1<f64>,          // futures and pairs' parity forwards; 0 is no bid
+    asks: Array1<f64>,          // f64::MAX is no ask
+    strikes: Array1<f64>,       // 0 for a future
+    disc_expiries: Array1<i64>, // each quote's own expiry (sec), where its discount is read
+    fwd_expiry_idx: Array1<usize>, // groups the quotes by step: indices into fwd_expiries
 }
 
 impl ForwardRateFitter {
@@ -148,11 +148,11 @@ impl ForwardRateFitter {
             init_fwd,
             init_disc,
             cost_cfg,
-            expiries: vec![],
+            fwd_expiries: vec![],
             bids: Array1::zeros(0),
             asks: Array1::zeros(0),
             strikes: Array1::zeros(0),
-            quote_expiries: Array1::zeros(0),
+            disc_expiries: Array1::zeros(0),
             fwd_expiry_idx: Array1::zeros(0),
         })
     }
@@ -223,12 +223,12 @@ impl ForwardRateFitter {
         }
         quotes.retain(|_, (bid, ask)| *bid != 0.0 || *ask != f64::MAX);
 
-        self.expiries = quotes.keys().map(|&(_, fwd_expiry, _)| fwd_expiry).collect();
-        self.expiries.sort_unstable();
-        self.expiries.dedup();
-        let step_of = |expiry: i64| self.expiries.partition_point(|&e| e < expiry);
+        self.fwd_expiries = quotes.keys().map(|&(_, fwd_expiry, _)| fwd_expiry).collect();
+        self.fwd_expiries.sort_unstable();
+        self.fwd_expiries.dedup();
+        let step_of = |expiry: i64| self.fwd_expiries.partition_point(|&e| e < expiry);
         self.fwd_expiry_idx = quotes.keys().map(|&(_, fwd_expiry, _)| step_of(fwd_expiry)).collect();
-        self.quote_expiries = quotes.keys().map(|&(expiry, _, _)| expiry).collect();
+        self.disc_expiries = quotes.keys().map(|&(expiry, _, _)| expiry).collect();
         self.bids = quotes.values().map(|&(bid, _)| bid).collect();
         self.asks = quotes.values().map(|&(_, ask)| ask).collect();
         self.strikes = quotes.keys().map(|&(_, _, strike)| f64::from_bits(strike)).collect();
@@ -266,7 +266,7 @@ impl ForwardRateFitter {
     }
 
     pub fn fit(&self) -> Result<ForwardRateFit> {
-        if self.expiries.is_empty() {
+        if self.fwd_expiries.is_empty() {
             return Ok(ForwardRateFit {
                 fwd: self.init_fwd.clone(),
                 disc: self.init_disc.clone(),
@@ -276,7 +276,7 @@ impl ForwardRateFitter {
         let years = self.step_years();
         let (mut fwd_rates, mut disc_rates): (Vec<f64>, Vec<f64>) = (vec![], vec![]);
         let mut cost = CostBreakdown::default();
-        for k in 0..self.expiries.len() {
+        for k in 0..self.fwd_expiries.len() {
             let ((fwd_rate, disc_rate), step_cost) = self.step_fitter(k, &fwd_rates, &disc_rates, &years).fit()?;
             fwd_rates.push(fwd_rate);
             disc_rates.push(disc_rate);
@@ -287,7 +287,7 @@ impl ForwardRateFitter {
         }
         let curve = |rates: Vec<f64>, tail: TailExtrapolation| StepRates {
             ref_sec: self.ref_sec,
-            expiries: self.expiries.clone(),
+            expiries: self.fwd_expiries.clone(),
             rates,
             tail,
         };
@@ -300,7 +300,7 @@ impl ForwardRateFitter {
 
     fn step_years(&self) -> Vec<f64> {
         let mut prev = self.ref_sec;
-        self.expiries
+        self.fwd_expiries
             .iter()
             .map(|&expiry| (expiry - std::mem::replace(&mut prev, expiry)) as f64 / SEC_PER_YEAR)
             .collect()
@@ -308,16 +308,16 @@ impl ForwardRateFitter {
 
     fn step_fitter(&self, k: usize, fwd_rates: &[f64], disc_rates: &[f64], years: &[f64]) -> StepFitter {
         let held = |rates: &[f64], steps: usize| -> f64 { rates[..steps].iter().zip(years).map(|(r, y)| r * y).sum() };
-        let step_start = |d: usize| if d == 0 { self.ref_sec } else { self.expiries[d - 1] };
-        let init_rate = |init: &StepRates| init.integral(step_start(k), self.expiries[k]) / years[k];
+        let step_start = |d: usize| if d == 0 { self.ref_sec } else { self.fwd_expiries[d - 1] };
+        let init_rate = |init: &StepRates| init.integral(step_start(k), self.fwd_expiries[k]) / years[k];
         let quotes: Vec<usize> = (0..self.bids.len()).filter(|&i| self.fwd_expiry_idx[i] == k).collect();
         // each pair's discount before this step's rate acts on it, and the share of the step it acts over: a pair
         // expiring in an earlier step reads held rates alone
         let (disc_starts, disc_shares): (Vec<f64>, Vec<f64>) = quotes
             .iter()
             .map(|&i| {
-                let d = self.expiries.partition_point(|&e| e < self.quote_expiries[i]);
-                let share = (self.quote_expiries[i] - step_start(d)) as f64 / SEC_PER_YEAR / years[d];
+                let d = self.fwd_expiries.partition_point(|&e| e < self.disc_expiries[i]);
+                let share = (self.disc_expiries[i] - step_start(d)) as f64 / SEC_PER_YEAR / years[d];
                 match d == k {
                     true => ((-held(disc_rates, k)).exp(), share),
                     false => ((-(held(disc_rates, d) + disc_rates[d] * share * years[d])).exp(), 0.0),
