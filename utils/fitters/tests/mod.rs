@@ -1,5 +1,7 @@
 mod fit_multithread;
+mod forward_rate_fitter;
 mod slice_fitter;
+mod step_rates;
 mod surface_fitter;
 
 /// When the tests' quotes are taken.
