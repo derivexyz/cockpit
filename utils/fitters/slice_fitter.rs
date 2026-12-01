@@ -120,7 +120,7 @@ const MAX_BUFFER_PX_FRAC: f64 = 0.1;
 
 /// Pulls each quoted side of a book in by `buffer` (at most `MAX_BUFFER_PX_FRAC` of that quote),
 /// never past the mid of a two-sided book. Missing sides (bid 0, ask f64::MAX) stay missing.
-fn buffered_bbo(bid: f64, ask: f64, buffer: f64) -> (f64, f64) {
+pub(crate) fn buffered_bbo(bid: f64, ask: f64, buffer: f64) -> (f64, f64) {
     let has_bid = bid > 0.0;
     let has_ask = ask < f64::MAX;
     let pulled_bid = if has_bid {
