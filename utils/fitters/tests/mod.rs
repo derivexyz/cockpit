@@ -1,4 +1,6 @@
+mod clock;
 mod fit_multithread;
+mod forward_var;
 mod forward_rate_fitter;
 mod slice_fitter;
 mod step_rates;
