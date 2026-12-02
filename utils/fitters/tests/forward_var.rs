@@ -1,8 +1,7 @@
 use super::clock::{equity_clock, near};
 use crate::fitters::clock::{UsEquityClock, VarClock};
-use crate::fitters::forward_var::{
-    project_total_vars, Event, FitFlag, FittedEvent, ForwardVarCurve, ForwardVarCurveFit, ForwardVarModel, FwdVarConfig,
-};
+use crate::fitters::forward_var::{Event, FittedEvent, ForwardVarCurve, FwdVarConfig};
+use crate::fitters::slice_fitter::CalibrationLog;
 use crate::SEC_PER_YEAR;
 use anyhow::Result;
 use serde::Deserialize;
@@ -21,16 +20,36 @@ fn event(offset: i64, length_sec: i64) -> Event {
     }
 }
 
+/// Closest non-decreasing term structure by equal-weight least squares.
+fn project_total_vars(total_vars: &BTreeMap<i64, f64>) -> BTreeMap<i64, f64> {
+    // pool adjacent decreasing blocks, retaining their means and counts
+    let mut blocks: Vec<(f64, usize)> = Vec::new();
+    for &value in total_vars.values() {
+        let (mut mean, mut count) = (value, 1);
+        while let Some(&(left, n)) = blocks.last() {
+            if left <= mean {
+                break;
+            }
+            blocks.pop();
+            count += n;
+            mean += (left - mean) * (n as f64 / count as f64);
+        }
+        blocks.push((mean, count));
+    }
+    let values = blocks.into_iter().flat_map(|(mean, count)| std::iter::repeat_n(mean, count));
+    total_vars.keys().copied().zip(values).collect()
+}
+
 fn hourly(values: &[f64]) -> BTreeMap<i64, f64> {
     (1..).zip(values).map(|(i, &v)| (START + i * HOUR, v)).collect()
 }
 
-fn fit(events: &[Event], values: &[f64]) -> Result<ForwardVarCurveFit> {
+fn fit(events: &[Event], values: &[f64], log: Option<&CalibrationLog>) -> Result<ForwardVarCurve> {
     let config = FwdVarConfig {
         clock: equity_clock(),
         events: events.to_vec(),
     };
-    ForwardVarModel::new(config)?.fit(START, &hourly(values))
+    config.fit(START, &hourly(values), log)
 }
 
 fn rebuilds(curve: &ForwardVarCurve, inputs: &BTreeMap<i64, f64>) -> Result<()> {
@@ -54,9 +73,9 @@ fn the_curve_rebuilds_its_expiries_and_adds_up_across_session_and_event_boundari
         .into_iter()
         .map(|(d, v)| (close + d * DAY, v))
         .collect();
-    let fit = ForwardVarModel::new(config)?.fit(START, &inputs)?;
-    assert!(fit.flags.is_empty());
-    let curve = fit.curve;
+    let log = CalibrationLog::new();
+    let curve = config.fit(START, &inputs, Some(&log))?;
+    assert!(log.contents().is_empty());
     assert_eq!(curve.events.len(), 2);
     assert!(curve.events.iter().all(|e| e.total_var > 0.));
     assert_eq!((curve.ref_sec, curve.end_sec), (START, close + 14 * DAY));
@@ -100,12 +119,12 @@ impl VarClock for LunchBreak {
 
 #[test]
 fn a_clock_with_a_lunch_break_fits_in_its_own_time() -> Result<()> {
-    let model = ForwardVarModel::new(FwdVarConfig {
+    let config = FwdVarConfig {
         clock: LunchBreak,
         events: vec![],
-    })?;
+    };
     let inputs = [(10, 9.), (20, 49.)].into();
-    let curve = model.fit(0, &inputs)?.curve;
+    let curve = config.fit(0, &inputs, None)?;
     rebuilds(&curve, &inputs)?;
     near(curve.get_total_var(4, 9)?, 3.);
     for (t, rate) in [(4, 1.), (5, 0.), (7, 0.), (8, 2.), (9, 2.), (10, 4.)] {
@@ -116,12 +135,12 @@ fn a_clock_with_a_lunch_break_fits_in_its_own_time() -> Result<()> {
 
 #[test]
 fn the_nearest_clean_interval_lends_its_level_and_the_events_share_the_rest() -> Result<()> {
-    let first = fit(&[event(1, 0)], &[4., 5., 15.])?.curve;
+    let first = fit(&[event(1, 0)], &[4., 5., 15.], None)?;
     near(first.events[0].total_var, 3.);
     // the later donor at 3 wins the tie with the earlier donor at 1
-    let tie = fit(&[event(2 * HOUR, 0)], &[1., 10., 13.])?.curve;
+    let tie = fit(&[event(2 * HOUR, 0)], &[1., 10., 13.], None)?;
     near(tie.events[0].total_var, 6.);
-    let shared = fit(&[event(30, 0), event(HOUR, 0)], &[7., 8.])?.curve;
+    let shared = fit(&[event(30, 0), event(HOUR, 0)], &[7., 8.], None)?;
     assert_eq!(shared.events.len(), 2);
     for e in &shared.events {
         near(e.total_var, 3.);
@@ -131,13 +150,13 @@ fn the_nearest_clean_interval_lends_its_level_and_the_events_share_the_rest() ->
 
 #[test]
 fn jumps_belong_to_the_right_endpoint_and_have_no_rate() -> Result<()> {
-    let curve = fit(&[event(60, 0)], &[3., 4.])?.curve;
+    let curve = fit(&[event(60, 0)], &[3., 4.], None)?;
     near(curve.get_total_var(START + 59, START + 60)?, 2. + 1. / 3600.);
     near(curve.get_total_var(START + 60, START + 61)?, 1. / 3600.);
     near(curve.get_total_var(START + 60, START + 60)?, 0.);
     near(curve.get_forward_var(START + 60)?, SEC_PER_YEAR / 3600.);
     let t = START + HOUR + 1;
-    let stacked = fit(&[event(HOUR + 1, 0); 3], &[1., 1.01, 1.01])?.curve;
+    let stacked = fit(&[event(HOUR + 1, 0); 3], &[1., 1.01, 1.01], None)?;
     assert_eq!(stacked.events.len(), 3);
     near(stacked.get_total_var(t - 1, t)?, 0.01);
     near(stacked.get_total_var(t, START + 2 * HOUR)?, 0.);
@@ -146,7 +165,7 @@ fn jumps_belong_to_the_right_endpoint_and_have_no_rate() -> Result<()> {
 
 #[test]
 fn a_fade_releases_variance_at_a_rate_that_falls_linearly_to_zero() -> Result<()> {
-    let curve = fit(&[event(100, 400)], &[5., 6.])?.curve;
+    let curve = fit(&[event(100, 400)], &[5., 6.], None)?;
     near(curve.events[0].total_var, 4.);
     near(curve.get_total_var(START + 100, START + 300)?, 200. / 3600. + 3.);
     near(curve.get_total_var(START + 300, START + HOUR)?, 3300. / 3600. + 1.);
@@ -166,32 +185,35 @@ fn a_fade_releases_variance_at_a_rate_that_falls_linearly_to_zero() -> Result<()
 }
 
 #[test]
-fn a_fit_flags_each_event_problem_once_and_rejects_straddling_windows() -> Result<()> {
-    for (events, values, flag) in [
+fn a_fit_logs_each_event_problem_and_rejects_straddling_windows() -> Result<()> {
+    let dropped = format!("dropped event at {}", START + HOUR + 1);
+    for (events, values, warning) in [
         (
             vec![event(1, 0), event(HOUR + 1, 0)],
             vec![1., 2., 5.],
-            FitFlag::NegativeLeftover,
+            "donor base uses all the variance",
         ),
-        (
-            vec![event(1, 0), event(HOUR + 1, 0)],
-            vec![1., 2.],
-            FitFlag::NoCleanDonor,
-        ),
-        (vec![event(HOUR + 1, 0); 2], vec![1.], FitFlag::EventDropped),
-        (vec![event(10, 0)], vec![1., 2.], FitFlag::NegativeLeftover),
+        (vec![event(1, 0), event(HOUR + 1, 0)], vec![1., 2.], "no clean donor"),
+        (vec![event(HOUR + 1, 0); 2], vec![1.], dropped.as_str()),
+        (vec![event(10, 0)], vec![1., 2.], "donor base uses all the variance"),
     ] {
-        let fit = fit(&events, &values)?;
-        assert_eq!(fit.flags, [flag]);
-        assert!(fit.curve.events.is_empty());
-        rebuilds(&fit.curve, &hourly(&values))?;
+        let log = CalibrationLog::new();
+        let curve = fit(&events, &values, Some(&log))?;
+        let contents = log.contents();
+        assert_eq!(contents.lines().count(), events.len());
+        for line in contents.lines() {
+            assert!(line.contains(warning), "{line}");
+        }
+        assert!(curve.events.is_empty());
+        rebuilds(&curve, &hourly(&values))?;
     }
     for e in [event(-1, 1), event(0, 0)] {
-        let past = fit(&[e], &[1.])?;
-        assert!(past.flags.is_empty() && past.curve.events.is_empty());
+        let log = CalibrationLog::new();
+        let past = fit(&[e], &[1.], Some(&log))?;
+        assert!(log.contents().is_empty() && past.events.is_empty());
     }
     for e in [event(-1, 2), event(0, 1), event(HOUR, 1)] {
-        assert!(fit(&[e], &[2., 3.]).is_err());
+        assert!(fit(&[e], &[2., 3.], None).is_err());
     }
     for e in [
         event(1, -1),
@@ -200,17 +222,13 @@ fn a_fit_flags_each_event_problem_once_and_rejects_straddling_windows() -> Resul
             length_sec: 1,
         },
     ] {
-        assert!(ForwardVarModel::new(FwdVarConfig {
-            clock: equity_clock(),
-            events: vec![e]
-        })
-        .is_err());
+        assert!(fit(&[e], &[1.], None).is_err());
     }
     Ok(())
 }
 
 #[test]
-fn an_event_on_a_flat_term_structure_is_flagged_whatever_the_rounding() -> Result<()> {
+fn an_event_on_a_flat_term_structure_is_logged_whatever_the_rounding() -> Result<()> {
     // equal levels either side leave the event nothing but rounding noise, of either sign
     // (up to 15 weeks, so no interval holds a clock change)
     for weeks in 1..=5 {
@@ -219,10 +237,14 @@ fn an_event_on_a_flat_term_structure_is_flagged_whatever_the_rounding() -> Resul
             events: vec![event(weeks * 7 * DAY + 1, 0)],
         };
         let inputs: BTreeMap<_, _> = (1..=3).map(|i| (START + i * weeks * 7 * DAY, 0.25 * i as f64)).collect();
-        let fit = ForwardVarModel::new(config)?.fit(START, &inputs)?;
-        assert_eq!(fit.flags, [FitFlag::NegativeLeftover], "{weeks} weeks");
-        assert!(fit.curve.events.is_empty(), "{weeks} weeks");
-        rebuilds(&fit.curve, &inputs)?;
+        let log = CalibrationLog::new();
+        let curve = config.fit(START, &inputs, Some(&log))?;
+        assert!(
+            log.contents().contains("donor base uses all the variance"),
+            "{weeks} weeks"
+        );
+        assert!(curve.events.is_empty(), "{weeks} weeks");
+        rebuilds(&curve, &inputs)?;
     }
     Ok(())
 }
@@ -233,15 +255,13 @@ fn decreasing_totals_name_the_expiry_and_their_projection_fits() -> Result<()> {
         clock: equity_clock(),
         events: vec![],
     };
-    let model = ForwardVarModel::new(config.clone())?;
-    assert_eq!(model.config(), &config);
     let inputs = hourly(&[1., 5., 4., 3., 7.]);
-    let err = model.fit(START, &inputs).unwrap_err();
+    let err = config.fit(START, &inputs, None).unwrap_err();
     assert!(err.to_string().contains(&(START + 3 * HOUR).to_string()));
     let projected = project_total_vars(&inputs);
     assert_eq!(projected, hourly(&[1., 4., 4., 4., 7.]));
     assert_eq!(project_total_vars(&projected), projected);
-    let curve = model.fit(START, &projected)?.curve;
+    let curve = config.fit(START, &projected, None)?;
     rebuilds(&curve, &projected)?;
     near(curve.get_forward_var(START + 2 * HOUR)?, 0.);
     Ok(())
@@ -257,17 +277,17 @@ impl VarClock for FixedPieces {
 
 #[test]
 fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<()> {
-    let curve = fit(&[], &[1.])?.curve;
+    let curve = fit(&[], &[1.], None)?;
     for (a, b) in [(START - 1, START), (START, START + HOUR + 1), (START + 1, START)] {
         assert!(curve.get_total_var(a, b).is_err());
     }
     for t in [START - 1, START + HOUR] {
         assert!(curve.get_forward_var(t).is_err());
     }
-    let model = ForwardVarModel::new(FwdVarConfig {
+    let config = FwdVarConfig {
         clock: equity_clock(),
         events: vec![],
-    })?;
+    };
     for inputs in [
         hourly(&[]),
         hourly(&[0.]),
@@ -275,7 +295,7 @@ fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<(
         [(START, 1.)].into(),
         [(253_402_300_800, 1.)].into(),
     ] {
-        assert!(model.fit(START, &inputs).is_err());
+        assert!(config.fit(START, &inputs, None).is_err());
     }
     for pieces in [
         vec![],
@@ -288,18 +308,18 @@ fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<(
         vec![(0, 1.), (11, 2.)],
         vec![(0, -1.), (5, 3.)],
     ] {
-        let model = ForwardVarModel::new(FwdVarConfig {
+        let config = FwdVarConfig {
             clock: FixedPieces(pieces),
             events: vec![],
-        })?;
-        assert!(model.fit(0, &[(10, 1.)].into()).is_err());
+        };
+        assert!(config.fit(0, &[(10, 1.)].into(), None).is_err());
     }
     // a level too small to hold: the curve could not give back its input
-    let lost = ForwardVarModel::new(FwdVarConfig {
+    let lost = FwdVarConfig {
         clock: FixedPieces(vec![(0, 1e300)]),
         events: vec![],
-    })?;
-    assert!(lost.fit(0, &[(10, 1e-100)].into()).is_err());
+    };
+    assert!(lost.fit(0, &[(10, 1e-100)].into(), None).is_err());
     Ok(())
 }
 
@@ -315,7 +335,7 @@ fn a_stored_curve_answers_without_its_clock_or_config() -> Result<()> {
         }
     );
     assert_eq!(serde_json::from_str::<Event>(r#"{"start_sec":10}"#)?.length_sec, 0);
-    let curve = fit(&[event(60, 0), event(200, 400)], &[5., 6.])?.curve;
+    let curve = fit(&[event(60, 0), event(200, 400)], &[5., 6.], None)?;
     let json = serde_json::to_string(&curve)?;
     let stored: ForwardVarCurve = serde_json::from_str(&json)?;
     for t in [START, START + 60, START + 300, START + HOUR] {
@@ -378,11 +398,9 @@ fn both_queries_refuse_a_malformed_curve_even_outside_the_damaged_piece() {
 #[test]
 fn curves_shared_or_cloned_across_threads_answer_as_on_one() -> Result<()> {
     fn shareable<T: Send + Sync + Clone + Debug>() {}
-    shareable::<ForwardVarModel<UsEquityClock>>();
     shareable::<FwdVarConfig<UsEquityClock>>();
     shareable::<ForwardVarCurve>();
-    shareable::<ForwardVarCurveFit>();
-    let curve = fit(&[event(100, 400)], &[5., 6.])?.curve;
+    let curve = fit(&[event(100, 400)], &[5., 6.], None)?;
     let query = |c: &ForwardVarCurve| -> Result<_> {
         Ok((
             c.get_total_var(START + 200, c.end_sec)?,
@@ -421,7 +439,7 @@ fn the_recorded_curves_are_reproduced_to_rounding() -> Result<()> {
     let cases: Vec<Recorded> = serde_json::from_str(include_str!("fixtures/forward_var.json"))?;
     assert_eq!(cases.len(), 48);
     assert!(cases.iter().filter(|c| c.project).count() >= 4);
-    let mut flags = Vec::new();
+    let log = CalibrationLog::new();
     for (i, case) in cases.into_iter().enumerate() {
         let clock = UsEquityClock {
             night: f64::from_bits(case.night),
@@ -438,26 +456,26 @@ fn the_recorded_curves_are_reproduced_to_rounding() -> Result<()> {
         } else {
             inputs
         };
-        let fit = ForwardVarModel::new(FwdVarConfig { clock, events })?.fit(case.ref_sec, &inputs)?;
-        flags.extend(fit.flags);
-        rebuilds(&fit.curve, &inputs)?;
+        let curve = FwdVarConfig { clock, events }.fit(case.ref_sec, &inputs, Some(&log))?;
+        rebuilds(&curve, &inputs)?;
         assert_eq!(case.queries.len(), 12);
         for (t, expiry, total, rate) in case.queries {
             let (total, rate) = (f64::from_bits(total), f64::from_bits(rate));
-            let got = fit.curve.get_total_var(t, expiry)?;
+            let got = curve.get_total_var(t, expiry)?;
             assert!(
                 (got - total).abs() <= 1e-12 * largest,
                 "case {i}, total over ({t}, {expiry}]: {got} vs {total}"
             );
-            let got = fit.curve.get_forward_var(t)?;
+            let got = curve.get_forward_var(t)?;
             assert!(
                 (got - rate).abs() <= 1e-9 * rate.abs(),
                 "case {i}, rate at {t}: {got} vs {rate}"
             );
         }
     }
-    for flag in [FitFlag::EventDropped, FitFlag::NegativeLeftover, FitFlag::NoCleanDonor] {
-        assert!(flags.contains(&flag), "{flag:?}");
+    let contents = log.contents();
+    for warning in ["dropped event", "donor base uses all the variance", "no clean donor"] {
+        assert!(contents.contains(warning), "{warning}");
     }
     Ok(())
 }

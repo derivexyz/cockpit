@@ -2,6 +2,7 @@
 //! Times are UTC epoch seconds. Total variance is sigma squared times years.
 
 use super::clock::VarClock;
+use super::slice_fitter::CalibrationLog;
 use crate::SEC_PER_YEAR;
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -24,29 +25,6 @@ pub struct FwdVarConfig<C> {
     /// Scheduled events that can carry variance above the base rate.
     #[serde(default)]
     pub events: Vec<Event>,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForwardVarModel<C> {
-    cfg: FwdVarConfig<C>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FitFlag {
-    /// An event starts after the last expiry.
-    EventDropped,
-    /// The donor's base uses all the available variance or more.
-    NegativeLeftover,
-    /// Every interval contains an event.
-    NoCleanDonor,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ForwardVarCurveFit {
-    /// The term structure with its base rates and event sizes.
-    pub curve: ForwardVarCurve,
-    /// Distinct warnings raised during the fit.
-    pub flags: Vec<FitFlag>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,29 +50,10 @@ pub struct ForwardVarCurve {
     pub events: Vec<FittedEvent>,
 }
 
-/// Closest non-decreasing term structure by equal-weight least squares.
-pub fn project_total_vars(total_vars: &BTreeMap<i64, f64>) -> BTreeMap<i64, f64> {
-    // pool adjacent decreasing blocks, retaining their means and counts
-    let mut blocks: Vec<(f64, usize)> = Vec::new();
-    for &value in total_vars.values() {
-        let (mut mean, mut count) = (value, 1);
-        while let Some(&(left, n)) = blocks.last() {
-            if left <= mean {
-                break;
-            }
-            blocks.pop();
-            count += n;
-            mean += (left - mean) * (n as f64 / count as f64);
-        }
-        blocks.push((mean, count));
-    }
-    let values = blocks.into_iter().flat_map(|(mean, count)| std::iter::repeat_n(mean, count));
-    total_vars.keys().copied().zip(values).collect()
-}
-
-fn spans(rates: &[(i64, f64)], end_sec: i64) -> impl Iterator<Item = (i64, i64, f64)> + '_ {
-    let ends = rates.iter().skip(1).map(|p| p.0).chain([end_sec]);
-    rates.iter().zip(ends).map(|(&(start, rate), end)| (start, end, rate))
+/// Maps start-keyed steps (t1, v1), (t2, v2), ... and a final end to (t1, t2, v1), (t2, t3, v2), ..., (tn, end, vn).
+fn spans(values: &[(i64, f64)], end_sec: i64) -> impl Iterator<Item = (i64, i64, f64)> + '_ {
+    let ends = values.iter().skip(1).map(|p| p.0).chain([end_sec]);
+    values.iter().zip(ends).map(|(&(start, value), end)| (start, end, value))
 }
 
 fn check_window(start_sec: i64, length_sec: i64) -> Result<()> {
@@ -105,19 +64,19 @@ fn check_window(start_sec: i64, length_sec: i64) -> Result<()> {
     Ok(())
 }
 
-fn validate_rates(rates: &[(i64, f64)], start: i64, end: i64) -> Result<()> {
+fn validate_steps(values: &[(i64, f64)], start: i64, end: i64) -> Result<()> {
     ensure!(
-        rates.first().map(|p| p.0) == Some(start),
-        "missing initial rate at {start}"
+        values.first().map(|p| p.0) == Some(start),
+        "missing initial step at {start}"
     );
-    for (a, b, rate) in spans(rates, end) {
-        ensure!(a < b && rate.is_finite() && rate >= 0., "invalid rate piece at {a}");
+    for (a, b, value) in spans(values, end) {
+        ensure!(a < b && value.is_finite() && value >= 0., "invalid step at {a}");
     }
     Ok(())
 }
 
 /// The stretch from the previous expiry to this one.
-struct Interval {
+struct VarianceInterval {
     expiry: i64,
     weights: Vec<(i64, f64)>,
     /// variance added over the interval, and its clock mass
@@ -126,48 +85,43 @@ struct Interval {
     events: Vec<Event>,
 }
 
-impl Interval {
+impl VarianceInterval {
     /// Base level per unit of clock mass, and the variance of each of its events.
-    fn allocate(&self, i: usize, donors: &[(usize, f64)], flags: &mut Vec<FitFlag>) -> (f64, f64) {
+    fn allocate(&self, i: usize, donors: &[(usize, f64)], calibration_log: Option<&CalibrationLog>) -> (f64, f64) {
         let own = self.added / self.mass;
         if self.events.is_empty() {
             return (own, 0.);
         }
         // the nearest interval without an event lends its level, the later one on a tie
         let Some(&(_, donor)) = donors.iter().min_by_key(|&&(j, _)| (i.abs_diff(j), std::cmp::Reverse(j))) else {
-            flag(flags, FitFlag::NoCleanDonor);
+            if let Some(log) = calibration_log {
+                log.for_expiry(self.expiry).push("no clean donor");
+            }
             return (own, 0.);
         };
         let leftover = self.added - donor * self.mass;
         // equal levels leave only rounding noise, of either sign
         if leftover <= 1e-9 * self.added {
-            flag(flags, FitFlag::NegativeLeftover);
+            if let Some(log) = calibration_log {
+                log.for_expiry(self.expiry).push("donor base uses all the variance");
+            }
             return (own, 0.);
         }
         (donor, leftover / self.events.len() as f64)
     }
 }
 
-fn flag(flags: &mut Vec<FitFlag>, warning: FitFlag) {
-    if !flags.contains(&warning) {
-        flags.push(warning);
-    }
-}
-
-impl<C: VarClock> ForwardVarModel<C> {
-    pub fn new(cfg: FwdVarConfig<C>) -> Result<Self> {
-        for e in &cfg.events {
+impl<C: VarClock> FwdVarConfig<C> {
+    /// `total_vars` is expiry (sec) -> ATM total variance from `ref_sec`.
+    pub fn fit(
+        &self,
+        ref_sec: i64,
+        total_vars: &BTreeMap<i64, f64>,
+        calibration_log: Option<&CalibrationLog>,
+    ) -> Result<ForwardVarCurve> {
+        for e in &self.events {
             check_window(e.start_sec, e.length_sec)?;
         }
-        Ok(Self { cfg })
-    }
-
-    pub fn config(&self) -> &FwdVarConfig<C> {
-        &self.cfg
-    }
-
-    /// `total_vars` is expiry (sec) -> ATM total variance from `ref_sec`.
-    pub fn fit(&self, ref_sec: i64, total_vars: &BTreeMap<i64, f64>) -> Result<ForwardVarCurveFit> {
         let (&end_sec, _) = total_vars.last_key_value().context("need at least one expiry")?;
         let (mut start, mut previous) = (ref_sec, 0.);
         let mut intervals = Vec::with_capacity(total_vars.len());
@@ -177,15 +131,15 @@ impl<C: VarClock> ForwardVarModel<C> {
                 "need positive finite variance at future expiry {expiry}"
             );
             ensure!(total >= previous, "negative forward variance into expiry {expiry}");
-            let weights = self.cfg.clock.weights(start, expiry)?;
-            validate_rates(&weights, start, expiry)?;
+            let weights = self.clock.weights(start, expiry)?;
+            validate_steps(&weights, start, expiry)?;
             let mass: f64 = spans(&weights, expiry).map(|(a, b, weight)| b.abs_diff(a) as f64 * weight).sum();
             let added = total - previous;
             ensure!(
                 (added / mass).is_finite(),
                 "no clock mass or level into expiry {expiry}"
             );
-            intervals.push(Interval {
+            intervals.push(VarianceInterval {
                 expiry,
                 weights,
                 added,
@@ -195,9 +149,8 @@ impl<C: VarClock> ForwardVarModel<C> {
             (start, previous) = (expiry, total);
         }
 
-        let mut flags = Vec::new();
-        for &e in &self.cfg.events {
-            let end = e.start_sec + e.length_sec; // checked in new
+        for &e in &self.events {
+            let end = e.start_sec + e.length_sec;
             if end <= ref_sec {
                 continue;
             }
@@ -209,8 +162,8 @@ impl<C: VarClock> ForwardVarModel<C> {
                     e.start_sec
                 );
                 interval.events.push(e);
-            } else {
-                flag(&mut flags, FitFlag::EventDropped);
+            } else if let Some(log) = calibration_log {
+                log.push(format!("dropped event at {} after the last expiry", e.start_sec));
             }
         }
 
@@ -228,7 +181,7 @@ impl<C: VarClock> ForwardVarModel<C> {
         };
         let mut rebuilt = 0.;
         for ((i, interval), &total) in intervals.iter().enumerate().zip(total_vars.values()) {
-            let (level, total_var) = interval.allocate(i, &donors, &mut flags);
+            let (level, total_var) = interval.allocate(i, &donors, calibration_log);
             for (start, end, weight) in spans(&interval.weights, interval.expiry) {
                 curve.rates.push((start, level * weight));
                 rebuilt += end.abs_diff(start) as f64 * (level * weight);
@@ -250,13 +203,13 @@ impl<C: VarClock> ForwardVarModel<C> {
                 interval.expiry
             );
         }
-        Ok(ForwardVarCurveFit { curve, flags })
+        Ok(curve)
     }
 }
 
 impl ForwardVarCurve {
     fn validate(&self) -> Result<()> {
-        validate_rates(&self.rates, self.ref_sec, self.end_sec)?;
+        validate_steps(&self.rates, self.ref_sec, self.end_sec)?;
         for e in &self.events {
             ensure!(e.total_var.is_finite() && e.total_var >= 0., "invalid event variance");
             check_window(e.start_sec, e.length_sec)?;
@@ -309,16 +262,16 @@ impl ForwardVarCurve {
 }
 
 impl FittedEvent {
-    fn variance_between(&self, from: i64, to: i64) -> f64 {
+    fn variance_between(&self, from_sec: i64, to_sec: i64) -> f64 {
         if self.length_sec == 0 {
-            return if from < self.start_sec && self.start_sec <= to {
+            return if from_sec < self.start_sec && self.start_sec <= to_sec {
                 self.total_var
             } else {
                 0.
             };
         }
         let end = self.start_sec + self.length_sec;
-        let (a, b) = (from.max(self.start_sec), to.min(end));
+        let (a, b) = (from_sec.max(self.start_sec), to_sec.min(end));
         if a >= b {
             return 0.;
         }

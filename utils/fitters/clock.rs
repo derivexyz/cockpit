@@ -3,7 +3,11 @@ use chrono::{DateTime, Datelike, NaiveDate};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// How fast variance time runs against wall time.
+/// How fast variance time runs against wall time. Clock mass measures variance time in arbitrary units.
+/// In `UsEquityClock` a regular session weighs 1.0, a 13:00 early close weighs `half_day`,
+/// an ordinary overnight closure weighs `night`, and Friday close to Monday open weighs `weekend`.
+/// Only ratios matter. The fit divides each interval's added variance by its mass, so a common scale
+/// cancels when the level is multiplied by the mass per second that `weights` returns on each piece.
 pub trait VarClock {
     /// Constant-rate pieces of [from_sec, to_sec): (start_sec, clock mass per second), in order from from_sec.
     fn weights(&self, from_sec: i64, to_sec: i64) -> Result<Vec<(i64, f64)>>;
