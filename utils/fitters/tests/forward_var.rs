@@ -1,6 +1,6 @@
 use super::clock::{equity_clock, near};
 use crate::fitters::clock::{UsEquityClock, VarClock};
-use crate::fitters::forward_var::{Event, FittedEvent, ForwardVarCurve, FwdVarConfig};
+use crate::fitters::forward_var::{Event, FittedEvent, ForwardVarCurve, FwdVarModel};
 use crate::fitters::slice_fitter::CalibrationLog;
 use crate::SEC_PER_YEAR;
 use anyhow::Result;
@@ -45,11 +45,11 @@ fn hourly(values: &[f64]) -> BTreeMap<i64, f64> {
 }
 
 fn fit(events: &[Event], values: &[f64], log: Option<&CalibrationLog>) -> Result<ForwardVarCurve> {
-    let config = FwdVarConfig {
+    let model = FwdVarModel {
         clock: equity_clock(),
         events: events.to_vec(),
     };
-    config.fit(START, &hourly(values), log)
+    model.fit(START, &hourly(values), log)
 }
 
 fn rebuilds(curve: &ForwardVarCurve, inputs: &BTreeMap<i64, f64>) -> Result<()> {
@@ -64,7 +64,7 @@ fn the_curve_rebuilds_its_expiries_and_adds_up_across_session_and_event_boundari
     let mut clock = equity_clock();
     clock.early_closes.insert(START / DAY + 2);
     clock.holidays.insert(START / DAY + 3);
-    let config = FwdVarConfig {
+    let model = FwdVarModel {
         clock,
         events: vec![event(DAY + 7 * HOUR, 0), event(8 * DAY, 4 * HOUR)],
     };
@@ -74,7 +74,7 @@ fn the_curve_rebuilds_its_expiries_and_adds_up_across_session_and_event_boundari
         .map(|(d, v)| (close + d * DAY, v))
         .collect();
     let log = CalibrationLog::new();
-    let curve = config.fit(START, &inputs, Some(&log))?;
+    let curve = model.fit(START, &inputs, Some(&log))?;
     assert!(log.contents().is_empty());
     assert_eq!(curve.events.len(), 2);
     assert!(curve.events.iter().all(|e| e.total_var > 0.));
@@ -119,12 +119,12 @@ impl VarClock for LunchBreak {
 
 #[test]
 fn a_clock_with_a_lunch_break_fits_in_its_own_time() -> Result<()> {
-    let config = FwdVarConfig {
+    let model = FwdVarModel {
         clock: LunchBreak,
         events: vec![],
     };
     let inputs = [(10, 9.), (20, 49.)].into();
-    let curve = config.fit(0, &inputs, None)?;
+    let curve = model.fit(0, &inputs, None)?;
     rebuilds(&curve, &inputs)?;
     near(curve.get_total_var(4, 9)?, 3.);
     for (t, rate) in [(4, 1.), (5, 0.), (7, 0.), (8, 2.), (9, 2.), (10, 4.)] {
@@ -232,13 +232,13 @@ fn an_event_on_a_flat_term_structure_is_logged_whatever_the_rounding() -> Result
     // equal levels either side leave the event nothing but rounding noise, of either sign
     // (up to 15 weeks, so no interval holds a clock change)
     for weeks in 1..=5 {
-        let config = FwdVarConfig {
+        let model = FwdVarModel {
             clock: equity_clock(),
             events: vec![event(weeks * 7 * DAY + 1, 0)],
         };
         let inputs: BTreeMap<_, _> = (1..=3).map(|i| (START + i * weeks * 7 * DAY, 0.25 * i as f64)).collect();
         let log = CalibrationLog::new();
-        let curve = config.fit(START, &inputs, Some(&log))?;
+        let curve = model.fit(START, &inputs, Some(&log))?;
         assert!(
             log.contents().contains("donor base uses all the variance"),
             "{weeks} weeks"
@@ -251,17 +251,17 @@ fn an_event_on_a_flat_term_structure_is_logged_whatever_the_rounding() -> Result
 
 #[test]
 fn decreasing_totals_name_the_expiry_and_their_projection_fits() -> Result<()> {
-    let config = FwdVarConfig {
+    let model = FwdVarModel {
         clock: equity_clock(),
         events: vec![],
     };
     let inputs = hourly(&[1., 5., 4., 3., 7.]);
-    let err = config.fit(START, &inputs, None).unwrap_err();
+    let err = model.fit(START, &inputs, None).unwrap_err();
     assert!(err.to_string().contains(&(START + 3 * HOUR).to_string()));
     let projected = project_total_vars(&inputs);
     assert_eq!(projected, hourly(&[1., 4., 4., 4., 7.]));
     assert_eq!(project_total_vars(&projected), projected);
-    let curve = config.fit(START, &projected, None)?;
+    let curve = model.fit(START, &projected, None)?;
     rebuilds(&curve, &projected)?;
     near(curve.get_forward_var(START + 2 * HOUR)?, 0.);
     Ok(())
@@ -284,7 +284,7 @@ fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<(
     for t in [START - 1, START + HOUR] {
         assert!(curve.get_forward_var(t).is_err());
     }
-    let config = FwdVarConfig {
+    let model = FwdVarModel {
         clock: equity_clock(),
         events: vec![],
     };
@@ -295,7 +295,7 @@ fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<(
         [(START, 1.)].into(),
         [(253_402_300_800, 1.)].into(),
     ] {
-        assert!(config.fit(START, &inputs, None).is_err());
+        assert!(model.fit(START, &inputs, None).is_err());
     }
     for pieces in [
         vec![],
@@ -308,14 +308,14 @@ fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<(
         vec![(0, 1.), (11, 2.)],
         vec![(0, -1.), (5, 3.)],
     ] {
-        let config = FwdVarConfig {
+        let model = FwdVarModel {
             clock: FixedPieces(pieces),
             events: vec![],
         };
-        assert!(config.fit(0, &[(10, 1.)].into(), None).is_err());
+        assert!(model.fit(0, &[(10, 1.)].into(), None).is_err());
     }
     // a level too small to hold: the curve could not give back its input
-    let lost = FwdVarConfig {
+    let lost = FwdVarModel {
         clock: FixedPieces(vec![(0, 1e300)]),
         events: vec![],
     };
@@ -325,11 +325,11 @@ fn unusable_inputs_and_queries_outside_the_fitted_range_are_errors() -> Result<(
 
 #[test]
 fn a_stored_curve_answers_without_its_clock_or_config() -> Result<()> {
-    let short: FwdVarConfig<UsEquityClock> =
+    let short: FwdVarModel<UsEquityClock> =
         serde_json::from_str(r#"{"clock":{"night":0.4,"weekend":0.8,"half_day":0.5}}"#)?;
     assert_eq!(
         short,
-        FwdVarConfig {
+        FwdVarModel {
             clock: equity_clock(),
             events: vec![]
         }
@@ -398,7 +398,7 @@ fn both_queries_refuse_a_malformed_curve_even_outside_the_damaged_piece() {
 #[test]
 fn curves_shared_or_cloned_across_threads_answer_as_on_one() -> Result<()> {
     fn shareable<T: Send + Sync + Clone + Debug>() {}
-    shareable::<FwdVarConfig<UsEquityClock>>();
+    shareable::<FwdVarModel<UsEquityClock>>();
     shareable::<ForwardVarCurve>();
     let curve = fit(&[event(100, 400)], &[5., 6.], None)?;
     let query = |c: &ForwardVarCurve| -> Result<_> {
@@ -456,7 +456,7 @@ fn the_recorded_curves_are_reproduced_to_rounding() -> Result<()> {
         } else {
             inputs
         };
-        let curve = FwdVarConfig { clock, events }.fit(case.ref_sec, &inputs, Some(&log))?;
+        let curve = FwdVarModel { clock, events }.fit(case.ref_sec, &inputs, Some(&log))?;
         rebuilds(&curve, &inputs)?;
         assert_eq!(case.queries.len(), 12);
         for (t, expiry, total, rate) in case.queries {

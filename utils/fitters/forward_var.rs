@@ -19,7 +19,7 @@ pub struct Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FwdVarConfig<C> {
+pub struct FwdVarModel<C> {
     /// Supplies the variance time between expiries.
     pub clock: C,
     /// Scheduled events that can carry variance above the base rate.
@@ -111,7 +111,7 @@ impl VarianceInterval {
     }
 }
 
-impl<C: VarClock> FwdVarConfig<C> {
+impl<C: VarClock> FwdVarModel<C> {
     /// `total_vars` is expiry (sec) -> ATM total variance from `ref_sec`.
     pub fn fit(
         &self,
