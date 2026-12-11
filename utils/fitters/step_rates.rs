@@ -17,6 +17,10 @@ pub enum TailExtrapolation {
     FlatZeroRate,
 }
 
+/// 2100-01-01T00:00:00Z, sec: the one expiry of a flat curve. Far enough out to never be reached, yet it fits stores
+/// that overflow on `i64::MAX`: u32 seconds (to 2106) and i64 nanoseconds (to 2262).
+pub const FLAT_CURVE_EXPIRY_SEC: i64 = 4_102_444_800;
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepRates {
     /// The time the curve is measured from, sec: its first step starts here and `FlatZeroRate` averages from here.
@@ -41,7 +45,7 @@ impl StepRates {
     pub fn new_flat(rate: f64) -> Self {
         Self {
             ref_sec: 0,
-            expiries: vec![i64::MAX],
+            expiries: vec![FLAT_CURVE_EXPIRY_SEC],
             rates: vec![rate],
             tail: TailExtrapolation::FlatFwdRate,
         }
