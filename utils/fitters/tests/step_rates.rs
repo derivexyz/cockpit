@@ -1,4 +1,4 @@
-use crate::fitters::step_rates::{StepRates, TailExtrapolation};
+use crate::fitters::step_rates::{StepRates, TailExtrapolation, FLAT_CURVE_EXPIRY_SEC};
 use crate::SEC_PER_YEAR;
 
 const NOW: i64 = 1_800_000_000;
@@ -21,6 +21,9 @@ fn a_flat_curve_carries_at_its_rate() {
     assert!((curve.growth(NOW, NOW + 30 * DAY) - (0.1095 * 30.0 * DAY_YEARS).exp()).abs() < 1e-15);
     assert_eq!(curve.integral(NOW, NOW), 0.0);
     assert_eq!(curve.integral(NOW + DAY, NOW), 0.0, "an expired expiry carries nothing");
+    let (far, years) = (FLAT_CURVE_EXPIRY_SEC + 100 * DAY, 200.0 * SEC_PER_YEAR);
+    let past_expiry = curve.integral(far, far + years as i64) / 200.0;
+    assert!((past_expiry - 0.1095).abs() < 1e-12, "the tail carries on at the rate past its one expiry");
 }
 
 #[test]
