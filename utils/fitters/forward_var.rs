@@ -9,13 +9,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// A scheduled release of variance.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Event {
     /// UTC epoch second at which the release starts.
     pub start_sec: i64,
     /// Duration of the linear fade in seconds, or zero for a jump.
     #[serde(default)]
     pub length_sec: i64,
+    /// Positive relative share of the excess variance in this interval.
+    #[serde(default = "default_weight")]
+    pub weight: f64,
+}
+
+fn default_weight() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -86,7 +93,7 @@ struct VarianceInterval {
 }
 
 impl VarianceInterval {
-    /// Base level per unit of clock mass, and the variance of each of its events.
+    /// Base level per unit of clock mass and the variance left for all events.
     fn allocate(&self, i: usize, donors: &[(usize, f64)], calibration_log: Option<&CalibrationLog>) -> (f64, f64) {
         let own = self.added / self.mass;
         if self.events.is_empty() {
@@ -107,7 +114,7 @@ impl VarianceInterval {
             }
             return (own, 0.);
         }
-        (donor, leftover / self.events.len() as f64)
+        (donor, leftover)
     }
 }
 
@@ -121,6 +128,11 @@ impl<C: VarClock> FwdVarModel<C> {
     ) -> Result<ForwardVarCurve> {
         for e in &self.events {
             check_window(e.start_sec, e.length_sec)?;
+            ensure!(
+                e.weight.is_finite() && e.weight > 0.,
+                "invalid event weight at {}",
+                e.start_sec
+            );
         }
         let (&end_sec, _) = total_vars.last_key_value().context("need at least one expiry")?;
         let (mut start, mut previous) = (ref_sec, 0.);
@@ -181,13 +193,21 @@ impl<C: VarClock> FwdVarModel<C> {
         };
         let mut rebuilt = 0.;
         for ((i, interval), &total) in intervals.iter().enumerate().zip(total_vars.values()) {
-            let (level, total_var) = interval.allocate(i, &donors, calibration_log);
+            let (level, leftover) = interval.allocate(i, &donors, calibration_log);
             for (start, end, weight) in spans(&interval.weights, interval.expiry) {
                 curve.rates.push((start, level * weight));
                 rebuilt += end.abs_diff(start) as f64 * (level * weight);
             }
-            if total_var > 0. {
+            if leftover > 0. {
+                // Scaling prevents overflow and makes equal weights exactly one.
+                let max = interval.events.iter().map(|e| e.weight).fold(0., f64::max);
+                let units = |e: &Event| e.weight / max;
+                let per_unit = leftover / interval.events.iter().map(units).sum::<f64>();
                 for e in &interval.events {
+                    let total_var = per_unit * units(e);
+                    if total_var == 0. {
+                        continue;
+                    }
                     curve.events.push(FittedEvent {
                         start_sec: e.start_sec,
                         length_sec: e.length_sec,

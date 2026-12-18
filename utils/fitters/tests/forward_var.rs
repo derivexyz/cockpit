@@ -17,6 +17,7 @@ fn event(offset: i64, length_sec: i64) -> Event {
     Event {
         start_sec: START + offset,
         length_sec,
+        weight: 1.,
     }
 }
 
@@ -149,6 +150,16 @@ fn the_nearest_clean_interval_lends_its_level_and_the_events_share_the_rest() ->
 }
 
 #[test]
+fn weights_split_only_the_excess_in_their_interval() -> Result<()> {
+    let mut events = [event(30, 60), event(HOUR, 0)];
+    events[1].weight = 3.;
+    let curve = fit(&events, &[7., 8.], None)?;
+    near(curve.events[0].total_var, 1.5);
+    near(curve.events[1].total_var, 4.5);
+    rebuilds(&curve, &hourly(&[7., 8.]))
+}
+
+#[test]
 fn jumps_belong_to_the_right_endpoint_and_have_no_rate() -> Result<()> {
     let curve = fit(&[event(60, 0)], &[3., 4.], None)?;
     near(curve.get_total_var(START + 59, START + 60)?, 2. + 1. / 3600.);
@@ -156,8 +167,13 @@ fn jumps_belong_to_the_right_endpoint_and_have_no_rate() -> Result<()> {
     near(curve.get_total_var(START + 60, START + 60)?, 0.);
     near(curve.get_forward_var(START + 60)?, SEC_PER_YEAR / 3600.);
     let t = START + HOUR + 1;
-    let stacked = fit(&[event(HOUR + 1, 0); 3], &[1., 1.01, 1.01], None)?;
+    let mut jump = event(HOUR + 1, 0);
+    jump.weight = 0.1;
+    let stacked = fit(&[jump; 3], &[1., 1.01, 1.01], None)?;
     assert_eq!(stacked.events.len(), 3);
+    for e in &stacked.events {
+        assert_eq!(e.total_var.to_bits(), ((1.01_f64 - 1.) / 3.).to_bits());
+    }
     near(stacked.get_total_var(t - 1, t)?, 0.01);
     near(stacked.get_total_var(t, START + 2 * HOUR)?, 0.);
     Ok(())
@@ -186,6 +202,10 @@ fn a_fade_releases_variance_at_a_rate_that_falls_linearly_to_zero() -> Result<()
 
 #[test]
 fn a_fit_logs_each_event_problem_and_rejects_straddling_windows() -> Result<()> {
+    for weight in [0., -1., f64::INFINITY, f64::NAN] {
+        let e = Event { weight, ..event(-1, 0) };
+        assert!(fit(&[e], &[1.], None).is_err());
+    }
     let dropped = format!("dropped event at {}", START + HOUR + 1);
     for (events, values, warning) in [
         (
@@ -220,6 +240,7 @@ fn a_fit_logs_each_event_problem_and_rejects_straddling_windows() -> Result<()> 
         Event {
             start_sec: i64::MAX,
             length_sec: 1,
+            weight: 1.,
         },
     ] {
         assert!(fit(&[e], &[1.], None).is_err());
@@ -334,7 +355,11 @@ fn a_stored_curve_answers_without_its_clock_or_config() -> Result<()> {
             events: vec![]
         }
     );
-    assert_eq!(serde_json::from_str::<Event>(r#"{"start_sec":10}"#)?.length_sec, 0);
+    let legacy: FwdVarModel<UsEquityClock> = serde_json::from_str(
+        r#"{"clock":{"night":0.4,"weekend":0.8,"half_day":0.5},"events":[{"start_sec":10},{"start_sec":20,"length_sec":5}]}"#,
+    )?;
+    assert_eq!((legacy.events[0].length_sec, legacy.events[1].length_sec), (0, 5));
+    assert!(legacy.events.iter().all(|e| e.weight == 1.));
     let curve = fit(&[event(60, 0), event(200, 400)], &[5., 6.], None)?;
     let json = serde_json::to_string(&curve)?;
     let stored: ForwardVarCurve = serde_json::from_str(&json)?;
@@ -448,7 +473,15 @@ fn the_recorded_curves_are_reproduced_to_rounding() -> Result<()> {
             holidays: case.holidays.into_iter().collect(),
             early_closes: case.early_closes.into_iter().collect(),
         };
-        let events = case.events.into_iter().map(|(start_sec, length_sec)| Event { start_sec, length_sec }).collect();
+        let events = case
+            .events
+            .into_iter()
+            .map(|(start_sec, length_sec)| Event {
+                start_sec,
+                length_sec,
+                weight: 1.,
+            })
+            .collect();
         let inputs: BTreeMap<_, _> = case.total_vars.into_iter().map(|(t, v)| (t, f64::from_bits(v))).collect();
         let largest = inputs.values().copied().fold(0., f64::max);
         let inputs = if case.project {
